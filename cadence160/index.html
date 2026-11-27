@@ -1216,19 +1216,19 @@ kbd {
 
         <div class="slot-grid">
           <div class="slot-card" data-s="0">
-            <label for="remixSlot1" class="slot-label">Slot 1 • Opener</label>
+            <label id="remixLabel1" for="remixSlot1" class="slot-label">Slot 1 • Opener</label>
             <select id="remixSlot1" class="slot-select"></select>
           </div>
           <div class="slot-card" data-s="1">
-            <label for="remixSlot2" class="slot-label">Slot 2 • Modal / Verb</label>
+            <label id="remixLabel2" for="remixSlot2" class="slot-label">Slot 2 • Modal / Verb</label>
             <select id="remixSlot2" class="slot-select"></select>
           </div>
           <div class="slot-card" data-s="2">
-            <label for="remixSlot3" class="slot-label">Slot 3 • Object / Topic</label>
+            <label id="remixLabel3" for="remixSlot3" class="slot-label">Slot 3 • Action / Object</label>
             <select id="remixSlot3" class="slot-select"></select>
           </div>
           <div class="slot-card" data-s="3">
-            <label for="remixSlot4" class="slot-label">Slot 4 • Politeness / Tag</label>
+            <label id="remixLabel4" for="remixSlot4" class="slot-label">Slot 4 • Time / Politeness</label>
             <select id="remixSlot4" class="slot-select"></select>
           </div>
         </div>
@@ -1315,7 +1315,7 @@ kbd {
         <div class="panel-head">
           <div>
             <h2 class="panel-title">Module Progress Breakdown</h2>
-            <p class="panel-sub">Isolated by active language pack — ready for French now, German &amp; Italian packs next.</p>
+            <p class="panel-sub">Isolated by active language pack — full 160-phrase matrices for French, German, and Italian.</p>
           </div>
         </div>
         <div id="moduleMasteryList" class="module-list"></div>
@@ -1383,8 +1383,9 @@ kbd {
         </div>
 
         <div id="neuralProgressWrap" class="download-progress hidden">
-          <div style="display:flex;justify-content:space-between;font-size:0.82rem;margin-bottom:0.45rem;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:0.75rem;font-size:0.82rem;margin-bottom:0.45rem;">
             <span id="neuralProgressLabel" class="mono">Preparing…</span>
+            <button type="button" id="cancelDownloadBtn" class="btn btn-ghost hidden" style="min-height:28px;padding:0.2rem 0.55rem;font-size:0.75rem;">Cancel</button>
           </div>
           <div class="meter-track"><div id="neuralProgressBar" class="meter-fill"></div></div>
         </div>
@@ -1461,7 +1462,7 @@ kbd {
         <div class="panel-head">
           <div>
             <h2 class="panel-title">Study Backup &amp; Custom Language Packs</h2>
-            <p class="panel-sub">Export/import SM-2 schedules or drop in future German (`de`) / Italian (`it`) 160-phrase JSON packs.</p>
+            <p class="panel-sub">Export/import SM-2 schedules or install additional custom 160-phrase JSON language packs.</p>
           </div>
         </div>
         <div style="display:flex;flex-wrap:wrap;gap:0.55rem;align-items:center;">
@@ -1516,7 +1517,16 @@ var ST_LANGS = new Set(['en','ko','ja','ar','bg','cs','da','de','el','es','et','
 function nwPost(msg, transfer) { self.postMessage(msg, transfer || []); }
 
 async function nwLoadScript(url) {
-  if (typeof importScripts === 'function') { importScripts(url); return; }
+  if (typeof importScripts === 'function') {
+    try { importScripts(url); return; } catch (e) {
+      // Fallback: fetch with CORS and import from a local Blob URL
+      const res = await fetch(url);
+      if (!res.ok) throw new Error('HTTP ' + res.status + ' loading runtime script');
+      const code = await res.text();
+      const blobUrl = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+      try { importScripts(blobUrl); return; } finally { URL.revokeObjectURL(blobUrl); }
+    }
+  }
   if (self.__loadScript) { await self.__loadScript(url); return; }
   throw new Error('No script loader available');
 }
@@ -1595,14 +1605,19 @@ async function nwOpenStore(name) {
   return NW.store;
 }
 
-/* ---------- Streaming Fetch with Progress ---------- */
-async function nwFetchBytes(url, expected, onBytes) {
+/* ---------- Streaming Fetch with Progress & Retry ---------- */
+async function nwFetchBytesOnce(url, expected, onBytes) {
   const res = await fetch(url);
   if (!res.ok) throw new Error('HTTP ' + res.status + ' downloading ' + url.split('/').pop());
+  // Note: under HTTP compression (br/gzip), Content-Length is the compressed wire size
+  // while res.body yields decompressed bytes (actual >= hdrLen). Never reject actual > hdrLen.
   const hdrLen = Number(res.headers.get('content-length') || 0);
   if (!res.body || !res.body.getReader) {
     const b = new Uint8Array(await res.arrayBuffer());
-    if (hdrLen && b.byteLength !== hdrLen) throw new Error('Incomplete download of ' + url.split('/').pop());
+    if (!b.byteLength) throw new Error('Empty response for ' + url.split('/').pop());
+    if (hdrLen > 1024 && b.byteLength < hdrLen) {
+      throw new Error('Truncated download of ' + url.split('/').pop() + ' (' + b.byteLength + ' / ' + hdrLen + ' bytes)');
+    }
     onBytes(b.byteLength);
     return b;
   }
@@ -1622,15 +1637,33 @@ async function nwFetchBytes(url, expected, onBytes) {
     onBytes(off);
   }
   const bytes = off === out.byteLength ? out : out.slice(0, off);
-  if (hdrLen && bytes.byteLength !== hdrLen) {
-    throw new Error('Download incomplete (' + bytes.byteLength + ' / ' + hdrLen + ' bytes)');
+  if (!bytes.byteLength) throw new Error('Empty download for ' + url.split('/').pop());
+  if (hdrLen > 1024 && bytes.byteLength < hdrLen) {
+    throw new Error('Download truncated (' + bytes.byteLength + ' / ' + hdrLen + ' bytes)');
   }
   return bytes;
 }
 
-async function nwEnsureFiles(items, allowDownload) {
+async function nwFetchBytes(url, expected, onBytes) {
+  let lastErr = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      return await nwFetchBytesOnce(url, expected, onBytes);
+    } catch (e) {
+      lastErr = e;
+      if (attempt < 2) {
+        onBytes(0);
+        await new Promise(r => setTimeout(r, attempt === 0 ? 600 : 1500));
+      }
+    }
+  }
+  throw lastErr;
+}
+
+async function nwEnsureFiles(items, allowDownload, keepBinariesInMem) {
   // items: [{ key, url, size, json }]
   const store = NW.store;
+  const keepBin = keepBinariesInMem !== false;
   const total = items.reduce((a, f) => a + (f.size || 0), 0);
   const loadedPer = {};
   let lastPost = 0;
@@ -1645,20 +1678,39 @@ async function nwEnsureFiles(items, allowDownload) {
   };
   const out = {};
   for (const f of items) {
-    let bytes = await store.get(f.url);
-    if (bytes && f.size && !f.json && bytes.byteLength !== f.size) bytes = null;
-    if (!bytes) {
+    const minBytes = f.json ? 2 : (f.url.endsWith('.onnx') || f.url.endsWith('.data') || f.url.endsWith('.wasm') ? 1024 : 64);
+    let cached = false;
+    let bytes = null;
+    if (!keepBin && !f.json && await store.has(f.url)) {
+      const sz = await store.size(f.url);
+      if (sz >= minBytes) cached = true;
+    } else {
+      bytes = await store.get(f.url);
+      if (bytes && bytes.byteLength < minBytes) bytes = null;
+      if (bytes) cached = true;
+    }
+    let storedOk = cached;
+    if (!cached) {
       if (!allowDownload) throw new Error('Required model file is not cached on this device: ' + f.key);
       nwPost({ type: 'phase', phase: 'download', file: f.key });
       bytes = await nwFetchBytes(f.url, f.size, n => report(f.key, n));
-      if (f.size && !f.json && bytes.byteLength !== f.size) {
-        throw new Error('Download of ' + f.key + ' size mismatch (' + bytes.byteLength + ' vs ' + f.size + ')');
+      if (bytes.byteLength < minBytes) {
+        throw new Error('Download of ' + f.key + ' was too small (' + bytes.byteLength + ' bytes)');
       }
-      try { await store.put(f.url, bytes); }
-      catch (e) { nwPost({ type: 'warn', message: 'Could not cache ' + f.key + ' on device (' + (e && e.message) + ').' }); }
+      if (f.json) {
+        try { JSON.parse(new TextDecoder().decode(bytes)); }
+        catch (je) { throw new Error('Downloaded ' + f.key + ' is not valid JSON'); }
+      }
+      try { await store.put(f.url, bytes); storedOk = true; }
+      catch (e) {
+        storedOk = false;
+        nwPost({ type: 'warn', message: 'Could not cache ' + f.key + ' on device (' + (e && e.message) + ').' });
+      }
     }
-    report(f.key, f.size || bytes.byteLength);
-    out[f.key] = bytes;
+    report(f.key, f.size || (bytes ? bytes.byteLength : 0));
+    // For large streaming bundles (Supertonic), drop binary bytes from RAM once cached on disk
+    if (keepBin || f.json || !storedOk) out[f.key] = bytes;
+    bytes = null;
   }
   nwPost({ type: 'progress', file: '', loaded: total, total });
   return out;
@@ -1834,7 +1886,7 @@ async function stSynth(text, lang, voice, speed, steps) {
   return { pcm, sr };
 }
 
-async function stCreateSessions(files, ep) {
+async function stCreateSessions(o, memFallback, ep) {
   const ort = NW.ort;
   const so = { executionProviders: ep, graphOptimizationLevel: 'all' };
   const names = [['dp', 'duration_predictor.onnx'], ['enc', 'text_encoder.onnx'],
@@ -1842,7 +1894,10 @@ async function stCreateSessions(files, ep) {
   const sess = {};
   for (const [key, file] of names) {
     nwPost({ type: 'phase', phase: 'compile', file });
-    sess[key] = await ort.InferenceSession.create(files[file], so);
+    let bytes = memFallback[file] || await NW.store.get(o.modelBase + file);
+    if (!bytes) throw new Error('Missing cached Supertonic model file: ' + file);
+    sess[key] = await ort.InferenceSession.create(bytes, so);
+    bytes = null;
   }
   return sess;
 }
@@ -1854,14 +1909,14 @@ async function stInit(o, allowDownload) {
   await nwReleaseAll();
 
   const items = o.files.map(f => ({ key: f.name, url: o.modelBase + f.name, size: f.size, json: !!f.json }));
-  let files = await nwEnsureFiles(items, allowDownload);
+  let files = await nwEnsureFiles(items, allowDownload, false);
   const dec = new TextDecoder();
   NW.st.cfg = JSON.parse(dec.decode(files['tts.json']));
   NW.st.indexer = Int32Array.from(JSON.parse(dec.decode(files['unicode_indexer.json'])));
 
   let backend = useGPU ? 'webgpu' : 'wasm';
   try {
-    NW.st.sess = await stCreateSessions(files, [backend]);
+    NW.st.sess = await stCreateSessions(o, files, [backend]);
     nwPost({ type: 'phase', phase: 'warmup', file: 'supertonic-3' });
     await stSynth(o.warmText || 'Bonjour.', o.warmLang || 'fr', o.warmVoice || 'F1', 1.0, 2);
   } catch (e) {
@@ -1869,7 +1924,7 @@ async function stInit(o, allowDownload) {
     nwPost({ type: 'warn', message: 'WebGPU init failed (' + (e && e.message) + '); falling back to WebAssembly.' });
     await nwReleaseAll();
     backend = 'wasm';
-    NW.st.sess = await stCreateSessions(files, ['wasm']);
+    NW.st.sess = await stCreateSessions(o, files, ['wasm']);
     await stSynth(o.warmText || 'Bonjour.', o.warmLang || 'fr', o.warmVoice || 'F1', 1.0, 2);
   }
   files = null;
@@ -2177,1313 +2232,20 @@ self.onmessage = async (e) => {
       .trim();
   }
 
-  // Normalized French dataset injected at build time.
-  const FR_DATA = {
-  "PHRASES_160": [
-    [
-      1,
-      1,
-      "1A. Social Openers",
-      "[Bonjour monsieur] / [bonsoir madame], [comment allez-vous] [aujourd'hui] ?",
-      "Hello sir / good evening ma'am, how are you doing today?"
-    ],
-    [
-      2,
-      1,
-      "1A. Social Openers",
-      "[Salut], [ça va très bien], [merci beaucoup], [et vous] ?",
-      "Hi, doing very well, thank you very much, and you?"
-    ],
-    [
-      3,
-      1,
-      "1A. Social Openers",
-      "[Excusez-moi de vous déranger], [mais j'ai une petite question] [s'il vous plaît].",
-      "Excuse me for bothering you, but I have a quick question please."
-    ],
-    [
-      4,
-      1,
-      "1A. Social Openers",
-      "[Pardon], [je suis vraiment désolé(e)], [c'est ma faute].",
-      "Pardon, I am really sorry, it's my fault."
-    ],
-    [
-      5,
-      1,
-      "1A. Social Openers",
-      "[Merci pour votre aide], [vous êtes très gentil(le)] ; [bonne journée] !",
-      "Thank you for your help, you are very kind; have a good day!"
-    ],
-    [
-      6,
-      1,
-      "1A. Social Openers",
-      "[De rien] / [je vous en prie], [ce n'est pas grave du tout] ; [bonne soirée] !",
-      "You're welcome, it's no big deal at all; have a good evening!"
-    ],
-    [
-      7,
-      1,
-      "1A. Social Openers",
-      "[Bien sûr], [je suis tout à fait d'accord] [avec vous] [sur ça].",
-      "Of course, I completely agree with you on that."
-    ],
-    [
-      8,
-      1,
-      "1A. Social Openers",
-      "[Santé] [tout le monde] [et bon appétit] ; [au revoir et à bientôt] !",
-      "Cheers everyone and enjoy your meal; goodbye and see you soon!"
-    ],
-    [
-      9,
-      1,
-      "1B. Conversational Repair",
-      "[En fait], [je parle seulement] [un petit peu de français], [pas très bien].",
-      "Actually, I only speak a little bit of French, not very well."
-    ],
-    [
-      10,
-      1,
-      "1B. Conversational Repair",
-      "[Est-ce que vous parlez anglais], [ou peut-être quelqu'un d'autre] [ici] ?",
-      "Do you speak English, or maybe someone else here?"
-    ],
-    [
-      11,
-      1,
-      "1B. Conversational Repair",
-      "[Je ne comprends pas] [ce que vous dites] [quand vous parlez si vite].",
-      "I don't understand what you're saying when you speak so fast."
-    ],
-    [
-      12,
-      1,
-      "1B. Conversational Repair",
-      "[Pouvez-vous répéter ça] [plus lentement] [s'il te plaît] ?",
-      "Can you repeat that more slowly please?"
-    ],
-    [
-      13,
-      1,
-      "1B. Conversational Repair",
-      "[Qu'est-ce que ça veut dire] [exactement], [ce mot-là] ?",
-      "What does that mean exactly, that word there?"
-    ],
-    [
-      14,
-      1,
-      "1B. Conversational Repair",
-      "[Comment dit-on] [cette chose] [en français], [je ne sais plus] ?",
-      "How do you say this thing in French, I don't know anymore?"
-    ],
-    [
-      15,
-      1,
-      "1B. Conversational Repair",
-      "[Pouvez-vous l'écrire] [sur ce papier] [ou me montrer] [sur mon téléphone] ?",
-      "Can you write it on this paper or show me on my phone?"
-    ],
-    [
-      16,
-      1,
-      "1B. Conversational Repair",
-      "[Attendez un instant], [je vais chercher la traduction] [pour être sûr(e)].",
-      "Wait a moment, I'm going to look for the translation to be sure."
-    ],
-    [
-      17,
-      1,
-      "1B. Conversational Repair",
-      "[Ah oui, maintenant je vois] [pourquoi vous avez raison] [et j'ai tort] !",
-      "Ah yes, now I see why you are right and I am wrong!"
-    ],
-    [
-      18,
-      1,
-      "1C. Questions & Negation",
-      "[Qu'est-ce que c'est] [là-bas], [et qui est cette personne] [avec lui] ?",
-      "What is that over there, and who is that person with him?"
-    ],
-    [
-      19,
-      1,
-      "1C. Questions & Negation",
-      "[Où sont les autres], [et quand est-ce qu'ils vont arriver] [chez nous] ?",
-      "Where are the others, and when are they going to arrive at our place?"
-    ],
-    [
-      20,
-      1,
-      "1C. Questions & Negation",
-      "[Combien de temps] [est-ce que ça prend] [pour faire tout ça] ?",
-      "How much time does it take to do all that?"
-    ],
-    [
-      21,
-      1,
-      "1C. Questions & Negation",
-      "[Lequel préférez-vous] [entre ces deux], [celui-ci ou laquelle] ?",
-      "Which one do you prefer between these two, this one or which (f)?"
-    ],
-    [
-      22,
-      1,
-      "1C. Questions & Negation",
-      "[Je n'ai rien vu] [comme ça], [et je ne connais personne] [dans ce coin].",
-      "I haven't seen anything like that, and I don't know anyone in this area."
-    ],
-    [
-      23,
-      1,
-      "1C. Questions & Negation",
-      "[Il n'y a plus de place] [aujourd'hui], [et on n'est jamais allé(e)s] [là].",
-      "There is no more room today, and we have never gone there."
-    ],
-    [
-      24,
-      1,
-      "1C. Questions & Negation",
-      "[Nous ne sommes pas encore prêt(e)s] [parce qu'il manque quelque chose] [d'important].",
-      "We aren't ready yet because something important is missing."
-    ],
-    [
-      25,
-      1,
-      "1C. Questions & Negation",
-      "[Du coup], [qu'est-ce qui se passe] [si personne ne répond] [avant ce soir] ?",
-      "So/As a result, what happens if nobody answers before tonight?"
-    ],
-    [
-      26,
-      2,
-      "2A. Desire (Je voudrais)",
-      "[Je voudrais acheter] [quelques billets] [pour toute ma famille] [demain matin].",
-      "I would like to buy a few tickets for my whole family tomorrow morning."
-    ],
-    [
-      27,
-      2,
-      "2A. Desire (On voudrait)",
-      "[On voudrait voir] [le vieux château] [et visiter le musée historique] [ensemble].",
-      "We would like to see the old castle and visit the historic museum together."
-    ],
-    [
-      28,
-      2,
-      "2A. Desire (J'ai envie de)",
-      "[J'ai vraiment envie de goûter] [un plat typique] [de cette région] [ce midi].",
-      "I really feel like tasting a typical dish from this region this afternoon (lunchtime)."
-    ],
-    [
-      29,
-      2,
-      "2A. Desire (Tu veux)",
-      "[Est-ce que tu veux boire] [un verre] [ou manger un morceau] [avec moi] ?",
-      "Do you want to drink a glass or eat a bite with me?"
-    ],
-    [
-      30,
-      2,
-      "2A. Desire (Ils veulent)",
-      "[Ils veulent rester] [encore deux jours] [parce que la ville est magnifique].",
-      "They want to stay two more days because the city is magnificent."
-    ],
-    [
-      31,
-      2,
-      "2A. Desire (Elle voudrait)",
-      "[Elle voudrait essayer] [ces chaussures noires] [dans une autre pointure] [si c'est possible].",
-      "She would like to try on these black shoes in another size if it's possible."
-    ],
-    [
-      32,
-      2,
-      "2B. Possibility (Je peux)",
-      "[Est-ce que je peux laisser] [ma grande valise] [et mon sac à dos] [à l'accueil] ?",
-      "Can I leave my big suitcase and my backpack at the front desk?"
-    ],
-    [
-      33,
-      2,
-      "2B. Possibility (On peut)",
-      "[Est-ce qu'on peut s'asseoir] [à cette table libre] [près de la fenêtre] ?",
-      "Can we sit down at this free table near the window?"
-    ],
-    [
-      34,
-      2,
-      "2B. Possibility (Vous pouvez)",
-      "[Vous pouvez utiliser] [notre ordinateur] [ou remplir ce formulaire] [directement].",
-      "You can use our computer or fill out this form directly."
-    ],
-    [
-      35,
-      2,
-      "2B. Possibility (Je ne peux pas)",
-      "[Je ne peux pas ouvrir] [la porte de ma chambre] [avec cette carte].",
-      "I cannot open the door of my room with this card."
-    ],
-    [
-      36,
-      2,
-      "2B. Possibility (Tu peux)",
-      "[Est-ce que tu peux m'attendre] [cinq minutes] [devant l'entrée principale] ?",
-      "Can you wait for me five minutes in front of the main entrance?"
-    ],
-    [
-      37,
-      2,
-      "2B. Possibility (On peut)",
-      "[On peut entendre la musique] [dans la rue], [mais on ne peut rien voir].",
-      "We can hear the music in the street, but we can't see anything."
-    ],
-    [
-      38,
-      2,
-      "2C. Need & Obligation",
-      "[J'ai besoin de trouver] [un distributeur] [pour retirer de l'argent liquide] [tout de suite].",
-      "I need to find an ATM to take out cash right away."
-    ],
-    [
-      39,
-      2,
-      "2C. Need & Obligation",
-      "[Nous avons besoin de changer] [notre réservation] [à cause d'un problème] [imprévu].",
-      "We need to change our reservation because of an unexpected problem."
-    ],
-    [
-      40,
-      2,
-      "2C. Need & Obligation",
-      "[Je dois partir tôt] [demain] [pour prendre le premier vol] [à l'aéroport].",
-      "I have to leave early tomorrow to catch the first flight at the airport."
-    ],
-    [
-      41,
-      2,
-      "2C. Need & Obligation",
-      "[Il faut absolument réserver] [à l'avance] [sinon c'est toujours complet] [le week-end].",
-      "It's absolutely necessary to book in advance otherwise it's always full on the weekend."
-    ],
-    [
-      42,
-      2,
-      "2C. Need & Obligation",
-      "[Il faut tourner à gauche] [après le pont], [puis continuer tout droit] [jusqu'au feu].",
-      "You have to turn left after the bridge, then continue straight ahead until the traffic light."
-    ],
-    [
-      43,
-      2,
-      "2C. Need & Obligation",
-      "[Vous devez signer ici] [et montrer une pièce d'identité] [ou votre passeport].",
-      "You must sign here and show an ID card or your passport."
-    ],
-    [
-      44,
-      2,
-      "2D. Future & Past Frames",
-      "[Ce soir, on va retrouver] [nos amis français] [pour discuter et s'amuser] [en ville].",
-      "Tonight, we are going to meet up with our French friends to chat and have fun in town."
-    ],
-    [
-      45,
-      2,
-      "2D. Future & Past Frames",
-      "[Cet après-midi, je vais marcher] [le long du fleuve] [et prendre des photos].",
-      "This afternoon, I am going to walk along the river and take photos."
-    ],
-    [
-      46,
-      2,
-      "2D. Future & Past Frames",
-      "[Demain, il va faire très beau], [donc nous allons louer des vélos] [à la journée].",
-      "Tomorrow, the weather is going to be very nice, so we are going to rent bikes for the day."
-    ],
-    [
-      47,
-      2,
-      "2D. Future & Past Frames",
-      "[Hier, j'ai perdu mon portefeuille] [pendant que je faisais les magasins] [au centre-ville].",
-      "Yesterday, I lost my wallet while I was shopping downtown."
-    ],
-    [
-      48,
-      2,
-      "2D. Future & Past Frames",
-      "[On a déjà mangé] [et on a bu du bon vin], [c'était vraiment délicieux] !",
-      "We already ate and we drank good wine, it was really delicious!"
-    ],
-    [
-      49,
-      2,
-      "2D. Future & Past Frames",
-      "[La semaine dernière, ils sont venus] [nous voir] [et ils sont partis] [ce matin].",
-      "Last week, they came to see us and they left this morning."
-    ],
-    [
-      50,
-      2,
-      "2D. Future & Past Frames",
-      "[J'ai oublié mon parapluie] [dans le taxi], [alors j'ai dû en acheter un nouveau].",
-      "I forgot my umbrella in the taxi, so I had to buy a new one."
-    ],
-    [
-      51,
-      3,
-      "3A. Streets & Landmarks",
-      "[Pardon, je suis perdu(e)] ; [où se trouve la station de métro] [la plus proche d'ici] ?",
-      "Pardon, I am lost; where is the closest metro station from here?"
-    ],
-    [
-      52,
-      3,
-      "3A. Streets & Landmarks",
-      "[Est-ce que la gare centrale] [est loin], [ou est-ce qu'on peut y aller à pied] ?",
-      "Is the central train station far, or can we go there on foot?"
-    ],
-    [
-      53,
-      3,
-      "3A. Streets & Landmarks",
-      "[Traversez la grande place], [passez devant l'église], [et c'est au coin de l'avenue].",
-      "Cross the big square, pass in front of the church, and it's at the corner of the avenue."
-    ],
-    [
-      54,
-      3,
-      "3A. Streets & Landmarks",
-      "[La banque est juste à côté de la pharmacie], [en face du jardin public].",
-      "The bank is right next to the pharmacy, across from the public park."
-    ],
-    [
-      55,
-      3,
-      "3A. Streets & Landmarks",
-      "[Le supermarché est derrière cet immeuble], [entre la boulangerie et le petit café].",
-      "The supermarket is behind this building, between the bakery and the small café."
-    ],
-    [
-      56,
-      3,
-      "3A. Streets & Landmarks",
-      "[Nous cherchons l'office de tourisme] [pour avoir un plan gratuit] [du quartier].",
-      "We are looking for the tourist office to get a free map of the neighborhood."
-    ],
-    [
-      57,
-      3,
-      "3A. Streets & Landmarks",
-      "[Cette rue est réservée aux piétons], [il est interdit de conduire] [ou de se garer ici].",
-      "This street is reserved for pedestrians, it is forbidden to drive or to park here."
-    ],
-    [
-      58,
-      3,
-      "3A. Streets & Landmarks",
-      "[Est-ce que ce chemin mène à la plage] [ou vers la montagne] [au sud] ?",
-      "Does this path lead to the beach or toward the mountain in the south?"
-    ],
-    [
-      59,
-      3,
-      "3A. Streets & Landmarks",
-      "[À quelle heure est-ce que le musée ouvre] [le matin] [et ferme le soir] ?",
-      "At what time does the museum open in the morning and close in the evening?"
-    ],
-    [
-      60,
-      3,
-      "3A. Streets & Landmarks",
-      "[Où est la sortie] [et où sont les toilettes publiques], [au sous-sol ou en haut] ?",
-      "Where is the exit and where are the public restrooms, in the basement or upstairs?"
-    ],
-    [
-      61,
-      3,
-      "3B. Trains, Metro & Flights",
-      "[Je voudrais un billet aller-retour] [et un aller simple] [pour Lyon] [en deuxième classe].",
-      "I would like a round-trip ticket and a one-way ticket to Lyon in second class."
-    ],
-    [
-      62,
-      3,
-      "3B. Trains, Metro & Flights",
-      "[Sur quel quai et quelle voie] [part le prochain train direct] [vers le nord] ?",
-      "On which platform and which track does the next direct train toward the north depart?"
-    ],
-    [
-      63,
-      3,
-      "3B. Trains, Metro & Flights",
-      "[Attention, notre train a vingt minutes de retard] [à cause d'une grève nationale] !",
-      "Watch out, our train has a twenty-minute delay because of a national strike!"
-    ],
-    [
-      64,
-      3,
-      "3B. Trains, Metro & Flights",
-      "[Mon vol a été annulé], [comment est-ce que je fais pour changer] [mon billet] ?",
-      "My flight was canceled, how do I go about changing my ticket?"
-    ],
-    [
-      65,
-      3,
-      "3B. Trains, Metro & Flights",
-      "[Est-ce que je dois changer de ligne] [et prendre une correspondance] [à cet arrêt] ?",
-      "Do I have to change lines and take a transfer at this stop?"
-    ],
-    [
-      66,
-      3,
-      "3B. Trains, Metro & Flights",
-      "[Dans quelle direction faut-il monter] [et à quelle station faut-il descendre] ?",
-      "In which direction must one get on and at which station must one get off?"
-    ],
-    [
-      67,
-      3,
-      "3B. Trains, Metro & Flights",
-      "[Excusez-moi, c'est ma place] [côté couloir], [le vôtre est le siège côté fenêtre].",
-      "Excuse me, this is my seat on the aisle side, yours is the window seat."
-    ],
-    [
-      68,
-      3,
-      "3B. Trains, Metro & Flights",
-      "[Où est la consigne] [pour garder nos bagages lourds] [pendant quelques heures] ?",
-      "Where is the luggage storage to keep our heavy bags for a few hours?"
-    ],
-    [
-      69,
-      3,
-      "3B. Trains, Metro & Flights",
-      "[Le dernier bus de nuit est déjà passé], [donc on doit appeler un taxi] [pour rentrer].",
-      "The last night bus has already passed, so we must call a taxi to go back home."
-    ],
-    [
-      70,
-      3,
-      "3B. Trains, Metro & Flights",
-      "[Combien coûte le trajet jusqu'au centre], [et est-ce que le compteur marche] ?",
-      "How much does the ride to the center cost, and is the meter working?"
-    ],
-    [
-      71,
-      3,
-      "3B. Trains, Metro & Flights",
-      "[Nous avons loué une petite voiture] [à la campagne], [mais on cherche une station-service].",
-      "We rented a small car in the countryside, but we are looking for a gas station."
-    ],
-    [
-      72,
-      3,
-      "3B. Trains, Metro & Flights",
-      "[Il faut faire le plein d'essence] [et payer le péage] [avant de quitter l'autoroute].",
-      "We have to fill up with gas and pay the toll before leaving the highway."
-    ],
-    [
-      73,
-      3,
-      "3C. Hotels & Check-in",
-      "[Bonjour, j'ai réservé une chambre double] [pour trois nuits] [au nom de Martin].",
-      "Hello, I booked a double room for three nights under the name Martin."
-    ],
-    [
-      74,
-      3,
-      "3C. Hotels & Check-in",
-      "[La chambre est au troisième étage], [vous pouvez prendre l'ascenseur ou l'escalier].",
-      "The room is on the third floor (4th US), you can take the elevator or the stairs."
-    ],
-    [
-      75,
-      3,
-      "3C. Hotels & Check-in",
-      "[Le petit-déjeuner est servi au rez-de-chaussée] [entre sept heures et dix heures].",
-      "Breakfast is served on the ground floor between seven o'clock and ten o'clock."
-    ],
-    [
-      76,
-      3,
-      "3C. Hotels & Check-in",
-      "[Quel est le mot de passe du Wi-Fi], [la connexion est très faible] [dans ma chambre] ?",
-      "What is the Wi-Fi password, the connection is very weak in my room?"
-    ],
-    [
-      77,
-      3,
-      "3C. Hotels & Check-in",
-      "[La climatisation est en panne] [et le chauffage ne marche pas], [il fait trop chaud/froid] !",
-      "The air conditioning is out of order and the heating doesn't work, it is too hot/cold!"
-    ],
-    [
-      78,
-      3,
-      "3C. Hotels & Check-in",
-      "[Pourriez-vous nous apporter] [un oreiller supplémentaire], [une couverture] [et deux serviettes propres] ?",
-      "Could you bring us an extra pillow, a blanket, and two clean towels?"
-    ],
-    [
-      79,
-      3,
-      "3C. Hotels & Check-in",
-      "[Il n'y a plus d'eau chaude dans la douche] [ni de savon] [dans la salle de bain].",
-      "There is no more hot water in the shower nor soap in the bathroom."
-    ],
-    [
-      80,
-      3,
-      "3C. Hotels & Check-in",
-      "[Il y a beaucoup de bruit dans le couloir], [est-ce qu'on peut avoir une chambre plus calme] ?",
-      "There is a lot of noise in the hallway, can we have a quieter room?"
-    ],
-    [
-      81,
-      4,
-      "4A. Cafés & Bakeries",
-      "[Bonjour, on voudrait boire un café] [en terrasse au soleil], [ou à l'intérieur s'il pleut].",
-      "Hello, we would like to drink a coffee on the patio in the sun, or inside if it rains."
-    ],
-    [
-      82,
-      4,
-      "4A. Cafés & Bakeries",
-      "[Pour moi, un café allongé], [un café crème avec du lait chaud], [et un thé vert].",
-      "For me, an espresso with hot water (Americano), a coffee with hot milk, and a green tea."
-    ],
-    [
-      83,
-      4,
-      "4A. Cafés & Bakeries",
-      "[Je vais prendre une baguette fraîche], [deux croissants au beurre], [et un pain au chocolat].",
-      "I'm going to take a fresh baguette, two butter croissants, and a chocolate croissant."
-    ],
-    [
-      84,
-      4,
-      "4A. Cafés & Bakeries",
-      "[C'est pour manger sur place] [ou pour emporter] [dans un sac] ?",
-      "Is it to eat here or to take away in a bag?"
-    ],
-    [
-      85,
-      4,
-      "4A. Cafés & Bakeries",
-      "[Pour l'apéritif, on va commander] [une bière pression bien fraîche] [et deux verres de vin blanc].",
-      "For pre-dinner drinks, we're going to order a nice cold draft beer and two glasses of white wine."
-    ],
-    [
-      86,
-      4,
-      "4A. Cafés & Bakeries",
-      "[Quel vin rouge sec] [ou quel champagne de la région] [est-ce que vous nous conseillez] ?",
-      "Which dry red wine or which champagne from the region do you recommend to us?"
-    ],
-    [
-      87,
-      4,
-      "4A. Cafés & Bakeries",
-      "[Est-ce que vous avez du jus d'orange pressé] [avec des glaçons] [pour les enfants] ?",
-      "Do you have freshly squeezed orange juice with ice cubes for the children?"
-    ],
-    [
-      88,
-      4,
-      "4A. Cafés & Bakeries",
-      "[Pourriez-vous nous amener] [une carafe d'eau plate gratuite] [et une bouteille d'eau gazeuse] ?",
-      "Could you bring us a free pitcher of still tap water and a bottle of sparkling water?"
-    ],
-    [
-      89,
-      4,
-      "4A. Cafés & Bakeries",
-      "[Cette pâtisserie au chocolat et aux amandes] [a l'air incroyable], [elle est faite maison] ?",
-      "This pastry with chocolate and almonds looks incredible, is it homemade?"
-    ],
-    [
-      90,
-      4,
-      "4A. Cafés & Bakeries",
-      "[J'ai très faim et j'ai soif], [arrêtons-nous dans cette brasserie] [pour déjeuner].",
-      "I am very hungry and I am thirsty, let's stop in this brasserie to eat lunch."
-    ],
-    [
-      91,
-      4,
-      "4B. Restaurant Ordering",
-      "[Bonsoir, nous n'avons pas réservé], [avez-vous une table pour quatre personnes] [pour dîner] ?",
-      "Good evening, we didn't book, do you have a table for four people for dinner?"
-    ],
-    [
-      92,
-      4,
-      "4B. Restaurant Ordering",
-      "[Pouvez-vous nous donner la carte des vins] [et nous dire quel est le plat du jour] ?",
-      "Can you give us the wine list and tell us what the dish of the day is?"
-    ],
-    [
-      93,
-      4,
-      "4B. Restaurant Ordering",
-      "[Je vais choisir la formule midi] [avec une entrée, un plat principal, et un dessert].",
-      "I am going to choose the lunch fixed-price menu with a starter, a main dish, and a dessert."
-    ],
-    [
-      94,
-      4,
-      "4B. Restaurant Ordering",
-      "[Comme entrée, je prends la soupe à l'oignon] [et mon mari prend la salade au fromage de chèvre].",
-      "As a starter, I'm having the onion soup and my husband is having the goat cheese salad."
-    ],
-    [
-      95,
-      4,
-      "4B. Restaurant Ordering",
-      "[Comment voulez-vous la cuisson de votre steak de bœuf] : [saignant, à point, ou bien cuit] ?",
-      "How do you want your beef steak cooked: rare, medium, or well-done?"
-    ],
-    [
-      96,
-      4,
-      "4B. Restaurant Ordering",
-      "[Je préfère le poulet rôti ou le canard] [avec des pommes de terre, des frites, ou des haricots verts].",
-      "I prefer the roast chicken or the duck with potatoes, fries, or green beans."
-    ],
-    [
-      97,
-      4,
-      "4B. Restaurant Ordering",
-      "[Avez-vous du poisson frais aujourd'hui], [comme du saumon, du thon, ou des fruits de mer] ?",
-      "Do you have fresh fish today, like salmon, tuna, or seafood?"
-    ],
-    [
-      98,
-      4,
-      "4B. Restaurant Ordering",
-      "[Les moules et les huîtres sont excellentes], [mais je n'aime pas les crevettes crues].",
-      "The mussels and oysters are excellent, but I don't like raw shrimp."
-    ],
-    [
-      99,
-      4,
-      "4B. Restaurant Ordering",
-      "[Je suis végétarien(ne)], [est-ce qu'il y a de la viande, du porc, ou du jambon] [dans cette quiche] ?",
-      "I am vegetarian, is there meat, pork, or ham in this quiche?"
-    ],
-    [
-      100,
-      4,
-      "4B. Restaurant Ordering",
-      "[Attention, j'ai une allergie grave aux noix] [et je dois manger sans gluten] [et sans lait].",
-      "Careful, I have a serious allergy to nuts and I must eat gluten-free and dairy-free."
-    ],
-    [
-      101,
-      4,
-      "4B. Restaurant Ordering",
-      "[Cette sauce à l'ail et à la moutarde] [est un peu trop salée et épicée] [pour mon goût].",
-      "This garlic and mustard sauce is a bit too salty and spicy for my taste."
-    ],
-    [
-      102,
-      4,
-      "4B. Restaurant Ordering",
-      "[Il me manque une fourchette propre], [un couteau, une petite cuillère, et une assiette].",
-      "I am missing a clean fork, a knife, a teaspoon, and a plate."
-    ],
-    [
-      103,
-      4,
-      "4B. Restaurant Ordering",
-      "[Pour le dessert, une crêpe sucrée au citron], [une tarte aux pommes, et une glace à la fraise].",
-      "For dessert, a sweet lemon crêpe, an apple tart, and a strawberry ice cream."
-    ],
-    [
-      104,
-      4,
-      "4B. Restaurant Ordering",
-      "[On a très bien mangé, tout était parfait] ; [l'addition s'il vous plaît] !",
-      "We ate very well (we're full), everything was perfect; the bill please!"
-    ],
-    [
-      105,
-      4,
-      "4C. Markets & Payment",
-      "[Allons au marché couvert ce matin] [pour acheter de quoi préparer un pique-nique] !",
-      "Let's go to the indoor market this morning to buy enough to prepare a picnic!"
-    ],
-    [
-      106,
-      4,
-      "4C. Markets & Payment",
-      "[Je voudrais un morceau de fromage de brebis], [six tranches de saucisson, et des œufs] [s'il vous plaît].",
-      "I would like a piece of sheep's milk cheese, six slices of cured sausage, and eggs please."
-    ],
-    [
-      107,
-      4,
-      "4C. Markets & Payment",
-      "[Mettez-moi un demi-kilo de tomates], [des carottes, des champignons, et un avocat mûr].",
-      "Put me down for half a kilo of tomatoes, carrots, mushrooms, and a ripe avocado."
-    ],
-    [
-      108,
-      4,
-      "4C. Markets & Payment",
-      "[Comme fruits, je vais prendre des bananes], [des pêches, des poires, des framboises, et du raisin].",
-      "As fruits, I'll take bananas, peaches, pears, raspberries, and grapes."
-    ],
-    [
-      109,
-      4,
-      "4C. Markets & Payment",
-      "[Il nous faut aussi du riz, des pâtes], [de l'huile d'olive, du vinaigre, du sel et du poivre].",
-      "We also need rice, pasta, olive oil, vinegar, salt, and pepper."
-    ],
-    [
-      110,
-      4,
-      "4C. Markets & Payment",
-      "[Est-ce que je peux goûter ce miel local] [et cette confiture avant d'acheter le pot] ?",
-      "Can I taste this local honey and this jam before buying the jar?"
-    ],
-    [
-      111,
-      4,
-      "4C. Markets & Payment",
-      "[Ne touchez pas les fruits directement], [le vendeur va vous servir] [lui-même].",
-      "Don't touch the fruits directly, the seller is going to serve you himself."
-    ],
-    [
-      112,
-      4,
-      "4C. Markets & Payment",
-      "[Ça fait combien au total] [pour tout ça] ? [Est-ce que c'est cher ou bon marché] ?",
-      "How much does that make in total for all that? Is it expensive or cheap?"
-    ],
-    [
-      113,
-      4,
-      "4C. Markets & Payment",
-      "[Est-ce que vous prenez la carte bancaire sans contact], [ou je dois payer en espèces] ?",
-      "Do you take contactless bank card, or do I have to pay in cash?"
-    ],
-    [
-      114,
-      4,
-      "4C. Markets & Payment",
-      "[Désolé, la machine ne marche pas], [avez-vous de la petite monnaie] [sur vingt euros] ?",
-      "Sorry, the machine isn't working, do you have small change on twenty euros?"
-    ],
-    [
-      115,
-      4,
-      "4C. Markets & Payment",
-      "[Voici votre reçu et votre ticket de caisse], [le service est compris mais on laisse un pourboire].",
-      "Here is your receipt and your register slip, service is included but we leave a tip."
-    ],
-    [
-      116,
-      5,
-      "5A. Small Talk & Culture",
-      "[Je m'appelle Thomas], [enchanté de vous rencontrer] ; [comment vous appelez-vous] ?",
-      "My name is Thomas, delighted to meet you; what is your name?"
-    ],
-    [
-      117,
-      5,
-      "5A. Small Talk & Culture",
-      "[D'où venez-vous] ? [Nous venons des États-Unis] [et nous sommes en vacances en France].",
-      "Where do you come from? We come from the United States and we are on vacation in France."
-    ],
-    [
-      118,
-      5,
-      "5A. Small Talk & Culture",
-      "[C'est la première fois que je visite votre pays], [j'adore la culture, l'art, et l'histoire].",
-      "It's the first time that I'm visiting your country, I love the culture, the art, and the history."
-    ],
-    [
-      119,
-      5,
-      "5A. Small Talk & Culture",
-      "[Dans quel quartier habitez-vous], [et depuis combien d'années vivez-vous ici] ?",
-      "In which neighborhood do you live, and for how many years have you been living here?"
-    ],
-    [
-      120,
-      5,
-      "5A. Small Talk & Culture",
-      "[Quel est votre métier] ? [Je travaille dans une entreprise] [et ma femme étudie à l'université].",
-      "What is your profession? I work in a company and my wife studies at the university."
-    ],
-    [
-      121,
-      5,
-      "5A. Small Talk & Culture",
-      "[Nous voyageons avec nos parents], [mon père, ma mère, mon frère, ma sœur, et notre fils].",
-      "We are traveling with our parents, my father, my mother, my brother, my sister, and our son."
-    ],
-    [
-      122,
-      5,
-      "5A. Small Talk & Culture",
-      "[Les gens ici sont super sympas et accueillants], [on a passé une soirée chouette] !",
-      "The people here are super nice and welcoming, we spent a cool evening!"
-    ],
-    [
-      123,
-      5,
-      "5A. Small Talk & Culture",
-      "[Qu'est-ce que vous aimez faire pendant le week-end] : [lire un livre, voir un film au cinéma, ou faire du sport] ?",
-      "What do you like to do during the weekend: read a book, see a movie at the theater, or play sports?"
-    ],
-    [
-      124,
-      5,
-      "5A. Small Talk & Culture",
-      "[C'est l'anniversaire de ma copine aujourd'hui], [alors je lui ai acheté un joli cadeau] [pour la fête].",
-      "It's my girlfriend's birthday today, so I bought her a pretty gift for the party."
-    ],
-    [
-      125,
-      5,
-      "5B. Weather & Shopping",
-      "[Quel temps fait-il dehors] [selon la météo] ? [Le ciel est bleu ou couvert de nuages gris] ?",
-      "What is the weather like outside according to the forecast? Is the sky blue or covered with gray clouds?"
-    ],
-    [
-      126,
-      5,
-      "5B. Weather & Shopping",
-      "[En été il fait chaud au soleil], [mais en hiver il fait froid, il y a du vent, et il neige].",
-      "In summer it's warm in the sun, but in winter it's cold, there is wind, and it snows."
-    ],
-    [
-      127,
-      5,
-      "5B. Weather & Shopping",
-      "[Au printemps les arbres et les fleurs sont beaux], [et en automne les feuilles tombent].",
-      "In spring the trees and flowers are beautiful, and in autumn the leaves fall."
-    ],
-    [
-      128,
-      5,
-      "5B. Weather & Shopping",
-      "[Je dois acheter un manteau chaud, un pull] [et une veste] [parce que mes vêtements sont mouillés].",
-      "I must buy a warm coat, a sweater, and a jacket because my clothes are wet."
-    ],
-    [
-      129,
-      5,
-      "5B. Weather & Shopping",
-      "[Elle cherche une robe bleue claire], [une jupe, une chemise blanche, et un pantalon en jean].",
-      "She is looking for a light blue dress, a skirt, a white button-down shirt, and jean pants."
-    ],
-    [
-      130,
-      5,
-      "5B. Weather & Shopping",
-      "[J'ai aussi besoin de chaussettes sèches], [d'un chapeau, et de lunettes de soleil] [en soldes].",
-      "I also need dry socks, a hat, and sunglasses on sale."
-    ],
-    [
-      131,
-      5,
-      "5B. Weather & Shopping",
-      "[Quelle est votre taille] ? [C'est trop grand ou trop petit], [où est la cabine pour essayer] ?",
-      "What is your size? It's too big or too small, where is the fitting room to try on?"
-    ],
-    [
-      132,
-      5,
-      "5C. Health & Emergencies",
-      "[Je ne me sens pas bien du tout], [je suis malade, fatigué(e), et j'ai de la fièvre].",
-      "I don't feel well at all, I am sick, tired, and I have a fever."
-    ],
-    [
-      133,
-      5,
-      "5C. Health & Emergencies",
-      "[J'ai très mal à la tête, à la gorge] [et au ventre] [depuis hier soir].",
-      "I have a bad ache in my head, throat, and stomach since yesterday evening."
-    ],
-    [
-      134,
-      5,
-      "5C. Health & Emergencies",
-      "[Bonjour monsieur le pharmacien], [avez-vous un médicament contre le rhume et la douleur] [sans ordonnance] ?",
-      "Hello Mr. Pharmacist, do you have a medicine against a cold and pain without a prescription?"
-    ],
-    [
-      135,
-      5,
-      "5C. Health & Emergencies",
-      "[Je suis tombé(e) dans la rue] [et je me suis blessé(e) au bras, à la main, à la jambe, et au pied].",
-      "I fell in the street and I injured my arm, hand, leg, and foot."
-    ],
-    [
-      136,
-      5,
-      "5C. Health & Emergencies",
-      "[Il me faut un pansement, de la crème solaire], [et quelque chose pour mes yeux et mes dents].",
-      "I need a bandage, sunscreen, and something for my eyes and my teeth."
-    ],
-    [
-      137,
-      5,
-      "5C. Health & Emergencies",
-      "[C'est une urgence médicale grave] [avec le cœur et du sang], [appelez un médecin ou l'hôpital] !",
-      "It is a serious medical emergency with the heart and blood, call a doctor or the hospital!"
-    ],
-    [
-      138,
-      5,
-      "5C. Health & Emergencies",
-      "[Au secours, attention] ! [Quelqu'un a volé mon téléphone portable] [et mon sac] !",
-      "Help, watch out! Someone stole my cell phone and my bag!"
-    ],
-    [
-      139,
-      5,
-      "5C. Health & Emergencies",
-      "[Où est le commissariat de police] [et l'ambassade américaine] [pour déclarer un vol] ?",
-      "Where is the police station and the American embassy to report a theft?"
-    ],
-    [
-      140,
-      5,
-      "5C. Health & Emergencies",
-      "[Ne vous inquiétez pas, j'ai une assurance voyage] [et mon numéro de téléphone est écrit ici].",
-      "Don't worry, I have travel insurance and my phone number is written here."
-    ],
-    [
-      141,
-      6,
-      "6A. Numbers & Prices",
-      "[Le code de la porte est zéro, un, deux, trois, quatre], [cinq, six, sept, huit, neuf, dix].",
-      "The door code is 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10."
-    ],
-    [
-      142,
-      6,
-      "6A. Numbers & Prices",
-      "[Le rendez-vous est entre onze heures, douze heures (midi)], [treize, quatorze, quinze, ou seize heures].",
-      "The appointment is between 11:00, 12:00 (noon), 13:00 (1 PM), 14:00 (2 PM), 15:00 (3 PM), or 16:00 (4 PM)."
-    ],
-    [
-      143,
-      6,
-      "6A. Numbers & Prices",
-      "[Ça coûte dix-sept, dix-huit, dix-neuf, ou vingt euros] [et trente, quarante, ou cinquante centimes].",
-      "It costs 17, 18, 19, or 20 euros and 30, 40, or 50 cents."
-    ],
-    [
-      144,
-      6,
-      "6A. Numbers & Prices",
-      "[Le train numéro soixante] [ou soixante-dix (soixante-et-onze)] [arrive dans quinze minutes].",
-      "Train number 60 or 70 (71) arrives in 15 minutes."
-    ],
-    [
-      145,
-      6,
-      "6A. Numbers & Prices",
-      "[La chambre coûte quatre-vingts] [ou quatre-vingt-dix (quatre-vingt-onze)] [à cent euros la nuit].",
-      "The room costs 80 or 90 (91) to 100 euros a night."
-    ],
-    [
-      146,
-      6,
-      "6A. Numbers & Prices",
-      "[Il y a plus de mille personnes ici], [et des millions d'habitants dans cette grande ville].",
-      "There are more than 1,000 people here, and millions of inhabitants in this big city."
-    ],
-    [
-      147,
-      6,
-      "6A. Numbers & Prices",
-      "[Il est huit heures et quart], [neuf heures et demie], [ou dix heures moins le quart].",
-      "It is 8:15, 9:30, or 9:45 (ten o'clock minus a quarter)."
-    ],
-    [
-      148,
-      6,
-      "6A. Numbers & Prices",
-      "[Nous avons marché cinq kilomètres] [pendant une demi-heure] [et bu un litre d'eau].",
-      "We walked five kilometers for half an hour and drank a liter of water."
-    ],
-    [
-      149,
-      6,
-      "6A. Numbers & Prices",
-      "[J'ai mangé la moitié de la boîte], [et il reste vingt pour cent de batterie] [sur mon chargeur].",
-      "I ate half of the box, and there is 20 percent battery left on my charger."
-    ],
-    [
-      150,
-      6,
-      "6A. Numbers & Prices",
-      "[Cette valise est deux fois plus lourde] [que l'autre qui est beaucoup plus légère] [et vide].",
-      "This suitcase is two times heavier than the other which is much lighter and empty."
-    ],
-    [
-      151,
-      6,
-      "6B. Calendar & Connectors",
-      "[Le magasin est ouvert lundi, mardi, mercredi, jeudi, et vendredi], [mais fermé samedi et dimanche].",
-      "The store is open Monday, Tuesday, Wednesday, Thursday, and Friday, but closed Saturday and Sunday."
-    ],
-    [
-      152,
-      6,
-      "6B. Calendar & Connectors",
-      "[En janvier, février, et mars] [les journées sont courtes], [mais en avril, mai, et juin] [elles sont longues].",
-      "In January, February, and March the days are short, but in April, May, and June they are long."
-    ],
-    [
-      153,
-      6,
-      "6B. Calendar & Connectors",
-      "[En juillet et en août tout le monde part en vacances], [puis rentre en septembre et octobre].",
-      "In July and August everyone leaves on vacation, then returns in September and October."
-    ],
-    [
-      154,
-      6,
-      "6B. Calendar & Connectors",
-      "[Nous préparons notre prochain voyage] [pour novembre ou décembre] [avant la fin de l'année].",
-      "We are preparing our next trip for November or December before the end of the year."
-    ],
-    [
-      155,
-      6,
-      "6B. Calendar & Connectors",
-      "[Attention, demain est un jour férié national], [donc tous les bureaux et les banques sont fermés].",
-      "Careful, tomorrow is a national public holiday, so all the offices and banks are closed."
-    ],
-    [
-      156,
-      6,
-      "6B. Calendar & Connectors",
-      "[Même si c'est difficile au début], [ça devient plus facile et naturel] [chaque jour].",
-      "Even if it is difficult at the beginning, it becomes easier and more natural every day."
-    ],
-    [
-      157,
-      6,
-      "6B. Calendar & Connectors",
-      "[Au lieu de prendre le métro bondé], [on a décidé de marcher] [grâce au beau temps].",
-      "Instead of taking the crowded metro, we decided to walk thanks to the nice weather."
-    ],
-    [
-      158,
-      6,
-      "6B. Calendar & Connectors",
-      "[Tout est prêt sauf mes chaussures], [pourtant je suis sûr(e) de les avoir mises] [près du lit].",
-      "Everything is ready except my shoes, however I am sure I put them near the bed."
-    ],
-    [
-      159,
-      6,
-      "6B. Calendar & Connectors",
-      "[C'était une expérience unique, drôle, et intéressante], [bien meilleure que ce que j'espérais] !",
-      "It was a unique, funny, and interesting experience, much better than what I hoped for!"
-    ],
-    [
-      160,
-      6,
-      "6B. Calendar & Connectors",
-      "[Merci infiniment pour cet accueil merveilleux], [j'espère revenir très bientôt en France] !",
-      "Thank you infinitely for this wonderful welcome, I hope to come back very soon to France!"
-    ]
-  ],
-  "REMIX_SLOTS": {
-    "slot1": [
-      {
-        "fr": "Excusez-moi,",
-        "en": "Excuse me,"
-      },
-      {
-        "fr": "Bonjour monsieur,",
-        "en": "Hello sir,"
-      },
-      {
-        "fr": "Bonsoir madame,",
-        "en": "Good evening ma'am,"
-      },
-      {
-        "fr": "Pardon, je suis désolé,",
-        "en": "Pardon, I am sorry,"
-      },
-      {
-        "fr": "En fait,",
-        "en": "Actually,"
-      },
-      {
-        "fr": "Du coup,",
-        "en": "So / As a result,"
-      },
-      {
-        "fr": "S'il vous plaît,",
-        "en": "Please,"
-      },
-      {
-        "fr": "Attendez un instant,",
-        "en": "Wait a moment,"
-      }
-    ],
-    "slot2": [
-      {
-        "fr": "je voudrais",
-        "en": "I would like to"
-      },
-      {
-        "fr": "est-ce qu'on peut",
-        "en": "can we"
-      },
-      {
-        "fr": "j'ai vraiment envie de",
-        "en": "I really feel like"
-      },
-      {
-        "fr": "j'ai besoin de",
-        "en": "I need to"
-      },
-      {
-        "fr": "je dois absolument",
-        "en": "I really must"
-      },
-      {
-        "fr": "il faut",
-        "en": "it is necessary to"
-      },
-      {
-        "fr": "on va",
-        "en": "we are going to"
-      },
-      {
-        "fr": "pouvez-vous",
-        "en": "can you"
-      }
-    ],
-    "slot3": [
-      {
-        "fr": "réserver une table pour deux personnes",
-        "en": "book a table for two people"
-      },
-      {
-        "fr": "payer l'addition par carte bancaire",
-        "en": "pay the bill by bank card"
-      },
-      {
-        "fr": "acheter un billet aller-retour pour Lyon",
-        "en": "buy a round-trip ticket to Lyon"
-      },
-      {
-        "fr": "laisser nos bagages lourds à l'accueil",
-        "en": "leave our heavy luggage at reception"
-      },
-      {
-        "fr": "commander une carafe d'eau plate gratuite",
-        "en": "order a free pitcher of tap water"
-      },
-      {
-        "fr": "goûter un plat typique de la région",
-        "en": "taste a typical dish of the region"
-      },
-      {
-        "fr": "trouver la station de métro la plus proche",
-        "en": "find the closest metro station"
-      },
-      {
-        "fr": "changer notre réservation d'hôtel",
-        "en": "change our hotel reservation"
-      },
-      {
-        "fr": "boire un café en terrasse au soleil",
-        "en": "drink a coffee on the patio in the sun"
-      }
-    ],
-    "slot4": [
-      {
-        "fr": "tout de suite.",
-        "en": "right away."
-      },
-      {
-        "fr": "ce soir, s'il vous plaît.",
-        "en": "tonight, please."
-      },
-      {
-        "fr": "demain matin très tôt.",
-        "en": "tomorrow morning very early."
-      },
-      {
-        "fr": "avant de partir à l'aéroport.",
-        "en": "before leaving for the airport."
-      },
-      {
-        "fr": "si c'est possible.",
-        "en": "if it's possible."
-      },
-      {
-        "fr": "pendant quelques heures.",
-        "en": "for a few hours."
-      },
-      {
-        "fr": "parce qu'il y a une grève aujourd'hui.",
-        "en": "because there is a strike today."
-      }
-    ]
-  },
-  "MODULE_METADATA": [
-    {
-      "id": 1,
-      "name": "Conversational Control Panel",
-      "range": "Phrases 1–25",
-      "total": 25,
-      "words": "120+ words"
-    },
-    {
-      "id": 2,
-      "name": "The Modal Power Engine",
-      "range": "Phrases 26–50",
-      "total": 25,
-      "words": "140+ words"
-    },
-    {
-      "id": 3,
-      "name": "Transit, Directions & Navigation",
-      "range": "Phrases 51–80",
-      "total": 30,
-      "words": "140+ words"
-    },
-    {
-      "id": 4,
-      "name": "Dining, Cafés, Bakeries & Markets",
-      "range": "Phrases 81–115",
-      "total": 35,
-      "words": "160+ words"
-    },
-    {
-      "id": 5,
-      "name": "Socializing, Weather & Emergencies",
-      "range": "Phrases 116–140",
-      "total": 25,
-      "words": "140+ words"
-    },
-    {
-      "id": 6,
-      "name": "Numbers, Calendar, Time & Quantities",
-      "range": "Phrases 141–160",
-      "total": 20,
-      "words": "100+ words"
-    }
-  ]
-};
+  // Normalized 160-phrase datasets injected at build time.
+  const FR_DATA = {"PHRASES_160":[[1,1,"1A. Social Openers","[Bonjour monsieur] / [bonsoir madame], [comment allez-vous] [aujourd'hui] ?","Hello sir / good evening ma'am, how are you doing today?"],[2,1,"1A. Social Openers","[Salut], [ça va très bien], [merci beaucoup], [et vous] ?","Hi, doing very well, thank you very much, and you?"],[3,1,"1A. Social Openers","[Excusez-moi de vous déranger], [mais j'ai une petite question] [s'il vous plaît].","Excuse me for bothering you, but I have a quick question please."],[4,1,"1A. Social Openers","[Pardon], [je suis vraiment désolé(e)], [c'est ma faute].","Pardon, I am really sorry, it's my fault."],[5,1,"1A. Social Openers","[Merci pour votre aide], [vous êtes très gentil(le)] ; [bonne journée] !","Thank you for your help, you are very kind; have a good day!"],[6,1,"1A. Social Openers","[De rien] / [je vous en prie], [ce n'est pas grave du tout] ; [bonne soirée] !","You're welcome, it's no big deal at all; have a good evening!"],[7,1,"1A. Social Openers","[Bien sûr], [je suis tout à fait d'accord] [avec vous] [sur ça].","Of course, I completely agree with you on that."],[8,1,"1A. Social Openers","[Santé] [tout le monde] [et bon appétit] ; [au revoir et à bientôt] !","Cheers everyone and enjoy your meal; goodbye and see you soon!"],[9,1,"1B. Conversational Repair","[En fait], [je parle seulement] [un petit peu de français], [pas très bien].","Actually, I only speak a little bit of French, not very well."],[10,1,"1B. Conversational Repair","[Est-ce que vous parlez anglais], [ou peut-être quelqu'un d'autre] [ici] ?","Do you speak English, or maybe someone else here?"],[11,1,"1B. Conversational Repair","[Je ne comprends pas] [ce que vous dites] [quand vous parlez si vite].","I don't understand what you're saying when you speak so fast."],[12,1,"1B. Conversational Repair","[Pouvez-vous répéter ça] [plus lentement] [s'il te plaît] ?","Can you repeat that more slowly please?"],[13,1,"1B. Conversational Repair","[Qu'est-ce que ça veut dire] [exactement], [ce mot-là] ?","What does that mean exactly, that word there?"],[14,1,"1B. Conversational Repair","[Comment dit-on] [cette chose] [en français], [je ne sais plus] ?","How do you say this thing in French, I don't know anymore?"],[15,1,"1B. Conversational Repair","[Pouvez-vous l'écrire] [sur ce papier] [ou me montrer] [sur mon téléphone] ?","Can you write it on this paper or show me on my phone?"],[16,1,"1B. Conversational Repair","[Attendez un instant], [je vais chercher la traduction] [pour être sûr(e)].","Wait a moment, I'm going to look for the translation to be sure."],[17,1,"1B. Conversational Repair","[Ah oui, maintenant je vois] [pourquoi vous avez raison] [et j'ai tort] !","Ah yes, now I see why you are right and I am wrong!"],[18,1,"1C. Questions & Negation","[Qu'est-ce que c'est] [là-bas], [et qui est cette personne] [avec lui] ?","What is that over there, and who is that person with him?"],[19,1,"1C. Questions & Negation","[Où sont les autres], [et quand est-ce qu'ils vont arriver] [chez nous] ?","Where are the others, and when are they going to arrive at our place?"],[20,1,"1C. Questions & Negation","[Combien de temps] [est-ce que ça prend] [pour faire tout ça] ?","How much time does it take to do all that?"],[21,1,"1C. Questions & Negation","[Lequel préférez-vous] [entre ces deux], [celui-ci ou laquelle] ?","Which one do you prefer between these two, this one or which (f)?"],[22,1,"1C. Questions & Negation","[Je n'ai rien vu] [comme ça], [et je ne connais personne] [dans ce coin].","I haven't seen anything like that, and I don't know anyone in this area."],[23,1,"1C. Questions & Negation","[Il n'y a plus de place] [aujourd'hui], [et on n'est jamais allé(e)s] [là].","There is no more room today, and we have never gone there."],[24,1,"1C. Questions & Negation","[Nous ne sommes pas encore prêt(e)s] [parce qu'il manque quelque chose] [d'important].","We aren't ready yet because something important is missing."],[25,1,"1C. Questions & Negation","[Du coup], [qu'est-ce qui se passe] [si personne ne répond] [avant ce soir] ?","So/As a result, what happens if nobody answers before tonight?"],[26,2,"2A. Desire (Je voudrais)","[Je voudrais acheter] [quelques billets] [pour toute ma famille] [demain matin].","I would like to buy a few tickets for my whole family tomorrow morning."],[27,2,"2A. Desire (On voudrait)","[On voudrait voir] [le vieux château] [et visiter le musée historique] [ensemble].","We would like to see the old castle and visit the historic museum together."],[28,2,"2A. Desire (J'ai envie de)","[J'ai vraiment envie de goûter] [un plat typique] [de cette région] [ce midi].","I really feel like tasting a typical dish from this region this afternoon (lunchtime)."],[29,2,"2A. Desire (Tu veux)","[Est-ce que tu veux boire] [un verre] [ou manger un morceau] [avec moi] ?","Do you want to drink a glass or eat a bite with me?"],[30,2,"2A. Desire (Ils veulent)","[Ils veulent rester] [encore deux jours] [parce que la ville est magnifique].","They want to stay two more days because the city is magnificent."],[31,2,"2A. Desire (Elle voudrait)","[Elle voudrait essayer] [ces chaussures noires] [dans une autre pointure] [si c'est possible].","She would like to try on these black shoes in another size if it's possible."],[32,2,"2B. Possibility (Je peux)","[Est-ce que je peux laisser] [ma grande valise] [et mon sac à dos] [à l'accueil] ?","Can I leave my big suitcase and my backpack at the front desk?"],[33,2,"2B. Possibility (On peut)","[Est-ce qu'on peut s'asseoir] [à cette table libre] [près de la fenêtre] ?","Can we sit down at this free table near the window?"],[34,2,"2B. Possibility (Vous pouvez)","[Vous pouvez utiliser] [notre ordinateur] [ou remplir ce formulaire] [directement].","You can use our computer or fill out this form directly."],[35,2,"2B. Possibility (Je ne peux pas)","[Je ne peux pas ouvrir] [la porte de ma chambre] [avec cette carte].","I cannot open the door of my room with this card."],[36,2,"2B. Possibility (Tu peux)","[Est-ce que tu peux m'attendre] [cinq minutes] [devant l'entrée principale] ?","Can you wait for me five minutes in front of the main entrance?"],[37,2,"2B. Possibility (On peut)","[On peut entendre la musique] [dans la rue], [mais on ne peut rien voir].","We can hear the music in the street, but we can't see anything."],[38,2,"2C. Need & Obligation","[J'ai besoin de trouver] [un distributeur] [pour retirer de l'argent liquide] [tout de suite].","I need to find an ATM to take out cash right away."],[39,2,"2C. Need & Obligation","[Nous avons besoin de changer] [notre réservation] [à cause d'un problème] [imprévu].","We need to change our reservation because of an unexpected problem."],[40,2,"2C. Need & Obligation","[Je dois partir tôt] [demain] [pour prendre le premier vol] [à l'aéroport].","I have to leave early tomorrow to catch the first flight at the airport."],[41,2,"2C. Need & Obligation","[Il faut absolument réserver] [à l'avance] [sinon c'est toujours complet] [le week-end].","It's absolutely necessary to book in advance otherwise it's always full on the weekend."],[42,2,"2C. Need & Obligation","[Il faut tourner à gauche] [après le pont], [puis continuer tout droit] [jusqu'au feu].","You have to turn left after the bridge, then continue straight ahead until the traffic light."],[43,2,"2C. Need & Obligation","[Vous devez signer ici] [et montrer une pièce d'identité] [ou votre passeport].","You must sign here and show an ID card or your passport."],[44,2,"2D. Future & Past Frames","[Ce soir, on va retrouver] [nos amis français] [pour discuter et s'amuser] [en ville].","Tonight, we are going to meet up with our French friends to chat and have fun in town."],[45,2,"2D. Future & Past Frames","[Cet après-midi, je vais marcher] [le long du fleuve] [et prendre des photos].","This afternoon, I am going to walk along the river and take photos."],[46,2,"2D. Future & Past Frames","[Demain, il va faire très beau], [donc nous allons louer des vélos] [à la journée].","Tomorrow, the weather is going to be very nice, so we are going to rent bikes for the day."],[47,2,"2D. Future & Past Frames","[Hier, j'ai perdu mon portefeuille] [pendant que je faisais les magasins] [au centre-ville].","Yesterday, I lost my wallet while I was shopping downtown."],[48,2,"2D. Future & Past Frames","[On a déjà mangé] [et on a bu du bon vin], [c'était vraiment délicieux] !","We already ate and we drank good wine, it was really delicious!"],[49,2,"2D. Future & Past Frames","[La semaine dernière, ils sont venus] [nous voir] [et ils sont partis] [ce matin].","Last week, they came to see us and they left this morning."],[50,2,"2D. Future & Past Frames","[J'ai oublié mon parapluie] [dans le taxi], [alors j'ai dû en acheter un nouveau].","I forgot my umbrella in the taxi, so I had to buy a new one."],[51,3,"3A. Streets & Landmarks","[Pardon, je suis perdu(e)] ; [où se trouve la station de métro] [la plus proche d'ici] ?","Pardon, I am lost; where is the closest metro station from here?"],[52,3,"3A. Streets & Landmarks","[Est-ce que la gare centrale] [est loin], [ou est-ce qu'on peut y aller à pied] ?","Is the central train station far, or can we go there on foot?"],[53,3,"3A. Streets & Landmarks","[Traversez la grande place], [passez devant l'église], [et c'est au coin de l'avenue].","Cross the big square, pass in front of the church, and it's at the corner of the avenue."],[54,3,"3A. Streets & Landmarks","[La banque est juste à côté de la pharmacie], [en face du jardin public].","The bank is right next to the pharmacy, across from the public park."],[55,3,"3A. Streets & Landmarks","[Le supermarché est derrière cet immeuble], [entre la boulangerie et le petit café].","The supermarket is behind this building, between the bakery and the small café."],[56,3,"3A. Streets & Landmarks","[Nous cherchons l'office de tourisme] [pour avoir un plan gratuit] [du quartier].","We are looking for the tourist office to get a free map of the neighborhood."],[57,3,"3A. Streets & Landmarks","[Cette rue est réservée aux piétons], [il est interdit de conduire] [ou de se garer ici].","This street is reserved for pedestrians, it is forbidden to drive or to park here."],[58,3,"3A. Streets & Landmarks","[Est-ce que ce chemin mène à la plage] [ou vers la montagne] [au sud] ?","Does this path lead to the beach or toward the mountain in the south?"],[59,3,"3A. Streets & Landmarks","[À quelle heure est-ce que le musée ouvre] [le matin] [et ferme le soir] ?","At what time does the museum open in the morning and close in the evening?"],[60,3,"3A. Streets & Landmarks","[Où est la sortie] [et où sont les toilettes publiques], [au sous-sol ou en haut] ?","Where is the exit and where are the public restrooms, in the basement or upstairs?"],[61,3,"3B. Trains, Metro & Flights","[Je voudrais un billet aller-retour] [et un aller simple] [pour Lyon] [en deuxième classe].","I would like a round-trip ticket and a one-way ticket to Lyon in second class."],[62,3,"3B. Trains, Metro & Flights","[Sur quel quai et quelle voie] [part le prochain train direct] [vers le nord] ?","On which platform and which track does the next direct train toward the north depart?"],[63,3,"3B. Trains, Metro & Flights","[Attention, notre train a vingt minutes de retard] [à cause d'une grève nationale] !","Watch out, our train has a twenty-minute delay because of a national strike!"],[64,3,"3B. Trains, Metro & Flights","[Mon vol a été annulé], [comment est-ce que je fais pour changer] [mon billet] ?","My flight was canceled, how do I go about changing my ticket?"],[65,3,"3B. Trains, Metro & Flights","[Est-ce que je dois changer de ligne] [et prendre une correspondance] [à cet arrêt] ?","Do I have to change lines and take a transfer at this stop?"],[66,3,"3B. Trains, Metro & Flights","[Dans quelle direction faut-il monter] [et à quelle station faut-il descendre] ?","In which direction must one get on and at which station must one get off?"],[67,3,"3B. Trains, Metro & Flights","[Excusez-moi, c'est ma place] [côté couloir], [le vôtre est le siège côté fenêtre].","Excuse me, this is my seat on the aisle side, yours is the window seat."],[68,3,"3B. Trains, Metro & Flights","[Où est la consigne] [pour garder nos bagages lourds] [pendant quelques heures] ?","Where is the luggage storage to keep our heavy bags for a few hours?"],[69,3,"3B. Trains, Metro & Flights","[Le dernier bus de nuit est déjà passé], [donc on doit appeler un taxi] [pour rentrer].","The last night bus has already passed, so we must call a taxi to go back home."],[70,3,"3B. Trains, Metro & Flights","[Combien coûte le trajet jusqu'au centre], [et est-ce que le compteur marche] ?","How much does the ride to the center cost, and is the meter working?"],[71,3,"3B. Trains, Metro & Flights","[Nous avons loué une petite voiture] [à la campagne], [mais on cherche une station-service].","We rented a small car in the countryside, but we are looking for a gas station."],[72,3,"3B. Trains, Metro & Flights","[Il faut faire le plein d'essence] [et payer le péage] [avant de quitter l'autoroute].","We have to fill up with gas and pay the toll before leaving the highway."],[73,3,"3C. Hotels & Check-in","[Bonjour, j'ai réservé une chambre double] [pour trois nuits] [au nom de Martin].","Hello, I booked a double room for three nights under the name Martin."],[74,3,"3C. Hotels & Check-in","[La chambre est au troisième étage], [vous pouvez prendre l'ascenseur ou l'escalier].","The room is on the third floor (4th US), you can take the elevator or the stairs."],[75,3,"3C. Hotels & Check-in","[Le petit-déjeuner est servi au rez-de-chaussée] [entre sept heures et dix heures].","Breakfast is served on the ground floor between seven o'clock and ten o'clock."],[76,3,"3C. Hotels & Check-in","[Quel est le mot de passe du Wi-Fi], [la connexion est très faible] [dans ma chambre] ?","What is the Wi-Fi password, the connection is very weak in my room?"],[77,3,"3C. Hotels & Check-in","[La climatisation est en panne] [et le chauffage ne marche pas], [il fait trop chaud/froid] !","The air conditioning is out of order and the heating doesn't work, it is too hot/cold!"],[78,3,"3C. Hotels & Check-in","[Pourriez-vous nous apporter] [un oreiller supplémentaire], [une couverture] [et deux serviettes propres] ?","Could you bring us an extra pillow, a blanket, and two clean towels?"],[79,3,"3C. Hotels & Check-in","[Il n'y a plus d'eau chaude dans la douche] [ni de savon] [dans la salle de bain].","There is no more hot water in the shower nor soap in the bathroom."],[80,3,"3C. Hotels & Check-in","[Il y a beaucoup de bruit dans le couloir], [est-ce qu'on peut avoir une chambre plus calme] ?","There is a lot of noise in the hallway, can we have a quieter room?"],[81,4,"4A. Cafés & Bakeries","[Bonjour, on voudrait boire un café] [en terrasse au soleil], [ou à l'intérieur s'il pleut].","Hello, we would like to drink a coffee on the patio in the sun, or inside if it rains."],[82,4,"4A. Cafés & Bakeries","[Pour moi, un café allongé], [un café crème avec du lait chaud], [et un thé vert].","For me, an espresso with hot water (Americano), a coffee with hot milk, and a green tea."],[83,4,"4A. Cafés & Bakeries","[Je vais prendre une baguette fraîche], [deux croissants au beurre], [et un pain au chocolat].","I'm going to take a fresh baguette, two butter croissants, and a chocolate croissant."],[84,4,"4A. Cafés & Bakeries","[C'est pour manger sur place] [ou pour emporter] [dans un sac] ?","Is it to eat here or to take away in a bag?"],[85,4,"4A. Cafés & Bakeries","[Pour l'apéritif, on va commander] [une bière pression bien fraîche] [et deux verres de vin blanc].","For pre-dinner drinks, we're going to order a nice cold draft beer and two glasses of white wine."],[86,4,"4A. Cafés & Bakeries","[Quel vin rouge sec] [ou quel champagne de la région] [est-ce que vous nous conseillez] ?","Which dry red wine or which champagne from the region do you recommend to us?"],[87,4,"4A. Cafés & Bakeries","[Est-ce que vous avez du jus d'orange pressé] [avec des glaçons] [pour les enfants] ?","Do you have freshly squeezed orange juice with ice cubes for the children?"],[88,4,"4A. Cafés & Bakeries","[Pourriez-vous nous amener] [une carafe d'eau plate gratuite] [et une bouteille d'eau gazeuse] ?","Could you bring us a free pitcher of still tap water and a bottle of sparkling water?"],[89,4,"4A. Cafés & Bakeries","[Cette pâtisserie au chocolat et aux amandes] [a l'air incroyable], [elle est faite maison] ?","This pastry with chocolate and almonds looks incredible, is it homemade?"],[90,4,"4A. Cafés & Bakeries","[J'ai très faim et j'ai soif], [arrêtons-nous dans cette brasserie] [pour déjeuner].","I am very hungry and I am thirsty, let's stop in this brasserie to eat lunch."],[91,4,"4B. Restaurant Ordering","[Bonsoir, nous n'avons pas réservé], [avez-vous une table pour quatre personnes] [pour dîner] ?","Good evening, we didn't book, do you have a table for four people for dinner?"],[92,4,"4B. Restaurant Ordering","[Pouvez-vous nous donner la carte des vins] [et nous dire quel est le plat du jour] ?","Can you give us the wine list and tell us what the dish of the day is?"],[93,4,"4B. Restaurant Ordering","[Je vais choisir la formule midi] [avec une entrée, un plat principal, et un dessert].","I am going to choose the lunch fixed-price menu with a starter, a main dish, and a dessert."],[94,4,"4B. Restaurant Ordering","[Comme entrée, je prends la soupe à l'oignon] [et mon mari prend la salade au fromage de chèvre].","As a starter, I'm having the onion soup and my husband is having the goat cheese salad."],[95,4,"4B. Restaurant Ordering","[Comment voulez-vous la cuisson de votre steak de bœuf] : [saignant, à point, ou bien cuit] ?","How do you want your beef steak cooked: rare, medium, or well-done?"],[96,4,"4B. Restaurant Ordering","[Je préfère le poulet rôti ou le canard] [avec des pommes de terre, des frites, ou des haricots verts].","I prefer the roast chicken or the duck with potatoes, fries, or green beans."],[97,4,"4B. Restaurant Ordering","[Avez-vous du poisson frais aujourd'hui], [comme du saumon, du thon, ou des fruits de mer] ?","Do you have fresh fish today, like salmon, tuna, or seafood?"],[98,4,"4B. Restaurant Ordering","[Les moules et les huîtres sont excellentes], [mais je n'aime pas les crevettes crues].","The mussels and oysters are excellent, but I don't like raw shrimp."],[99,4,"4B. Restaurant Ordering","[Je suis végétarien(ne)], [est-ce qu'il y a de la viande, du porc, ou du jambon] [dans cette quiche] ?","I am vegetarian, is there meat, pork, or ham in this quiche?"],[100,4,"4B. Restaurant Ordering","[Attention, j'ai une allergie grave aux noix] [et je dois manger sans gluten] [et sans lait].","Careful, I have a serious allergy to nuts and I must eat gluten-free and dairy-free."],[101,4,"4B. Restaurant Ordering","[Cette sauce à l'ail et à la moutarde] [est un peu trop salée et épicée] [pour mon goût].","This garlic and mustard sauce is a bit too salty and spicy for my taste."],[102,4,"4B. Restaurant Ordering","[Il me manque une fourchette propre], [un couteau, une petite cuillère, et une assiette].","I am missing a clean fork, a knife, a teaspoon, and a plate."],[103,4,"4B. Restaurant Ordering","[Pour le dessert, une crêpe sucrée au citron], [une tarte aux pommes, et une glace à la fraise].","For dessert, a sweet lemon crêpe, an apple tart, and a strawberry ice cream."],[104,4,"4B. Restaurant Ordering","[On a très bien mangé, tout était parfait] ; [l'addition s'il vous plaît] !","We ate very well (we're full), everything was perfect; the bill please!"],[105,4,"4C. Markets & Payment","[Allons au marché couvert ce matin] [pour acheter de quoi préparer un pique-nique] !","Let's go to the indoor market this morning to buy enough to prepare a picnic!"],[106,4,"4C. Markets & Payment","[Je voudrais un morceau de fromage de brebis], [six tranches de saucisson, et des œufs] [s'il vous plaît].","I would like a piece of sheep's milk cheese, six slices of cured sausage, and eggs please."],[107,4,"4C. Markets & Payment","[Mettez-moi un demi-kilo de tomates], [des carottes, des champignons, et un avocat mûr].","Put me down for half a kilo of tomatoes, carrots, mushrooms, and a ripe avocado."],[108,4,"4C. Markets & Payment","[Comme fruits, je vais prendre des bananes], [des pêches, des poires, des framboises, et du raisin].","As fruits, I'll take bananas, peaches, pears, raspberries, and grapes."],[109,4,"4C. Markets & Payment","[Il nous faut aussi du riz, des pâtes], [de l'huile d'olive, du vinaigre, du sel et du poivre].","We also need rice, pasta, olive oil, vinegar, salt, and pepper."],[110,4,"4C. Markets & Payment","[Est-ce que je peux goûter ce miel local] [et cette confiture avant d'acheter le pot] ?","Can I taste this local honey and this jam before buying the jar?"],[111,4,"4C. Markets & Payment","[Ne touchez pas les fruits directement], [le vendeur va vous servir] [lui-même].","Don't touch the fruits directly, the seller is going to serve you himself."],[112,4,"4C. Markets & Payment","[Ça fait combien au total] [pour tout ça] ? [Est-ce que c'est cher ou bon marché] ?","How much does that make in total for all that? Is it expensive or cheap?"],[113,4,"4C. Markets & Payment","[Est-ce que vous prenez la carte bancaire sans contact], [ou je dois payer en espèces] ?","Do you take contactless bank card, or do I have to pay in cash?"],[114,4,"4C. Markets & Payment","[Désolé, la machine ne marche pas], [avez-vous de la petite monnaie] [sur vingt euros] ?","Sorry, the machine isn't working, do you have small change on twenty euros?"],[115,4,"4C. Markets & Payment","[Voici votre reçu et votre ticket de caisse], [le service est compris mais on laisse un pourboire].","Here is your receipt and your register slip, service is included but we leave a tip."],[116,5,"5A. Small Talk & Culture","[Je m'appelle Thomas], [enchanté de vous rencontrer] ; [comment vous appelez-vous] ?","My name is Thomas, delighted to meet you; what is your name?"],[117,5,"5A. Small Talk & Culture","[D'où venez-vous] ? [Nous venons des États-Unis] [et nous sommes en vacances en France].","Where do you come from? We come from the United States and we are on vacation in France."],[118,5,"5A. Small Talk & Culture","[C'est la première fois que je visite votre pays], [j'adore la culture, l'art, et l'histoire].","It's the first time that I'm visiting your country, I love the culture, the art, and the history."],[119,5,"5A. Small Talk & Culture","[Dans quel quartier habitez-vous], [et depuis combien d'années vivez-vous ici] ?","In which neighborhood do you live, and for how many years have you been living here?"],[120,5,"5A. Small Talk & Culture","[Quel est votre métier] ? [Je travaille dans une entreprise] [et ma femme étudie à l'université].","What is your profession? I work in a company and my wife studies at the university."],[121,5,"5A. Small Talk & Culture","[Nous voyageons avec nos parents], [mon père, ma mère, mon frère, ma sœur, et notre fils].","We are traveling with our parents, my father, my mother, my brother, my sister, and our son."],[122,5,"5A. Small Talk & Culture","[Les gens ici sont super sympas et accueillants], [on a passé une soirée chouette] !","The people here are super nice and welcoming, we spent a cool evening!"],[123,5,"5A. Small Talk & Culture","[Qu'est-ce que vous aimez faire pendant le week-end] : [lire un livre, voir un film au cinéma, ou faire du sport] ?","What do you like to do during the weekend: read a book, see a movie at the theater, or play sports?"],[124,5,"5A. Small Talk & Culture","[C'est l'anniversaire de ma copine aujourd'hui], [alors je lui ai acheté un joli cadeau] [pour la fête].","It's my girlfriend's birthday today, so I bought her a pretty gift for the party."],[125,5,"5B. Weather & Shopping","[Quel temps fait-il dehors] [selon la météo] ? [Le ciel est bleu ou couvert de nuages gris] ?","What is the weather like outside according to the forecast? Is the sky blue or covered with gray clouds?"],[126,5,"5B. Weather & Shopping","[En été il fait chaud au soleil], [mais en hiver il fait froid, il y a du vent, et il neige].","In summer it's warm in the sun, but in winter it's cold, there is wind, and it snows."],[127,5,"5B. Weather & Shopping","[Au printemps les arbres et les fleurs sont beaux], [et en automne les feuilles tombent].","In spring the trees and flowers are beautiful, and in autumn the leaves fall."],[128,5,"5B. Weather & Shopping","[Je dois acheter un manteau chaud, un pull] [et une veste] [parce que mes vêtements sont mouillés].","I must buy a warm coat, a sweater, and a jacket because my clothes are wet."],[129,5,"5B. Weather & Shopping","[Elle cherche une robe bleue claire], [une jupe, une chemise blanche, et un pantalon en jean].","She is looking for a light blue dress, a skirt, a white button-down shirt, and jean pants."],[130,5,"5B. Weather & Shopping","[J'ai aussi besoin de chaussettes sèches], [d'un chapeau, et de lunettes de soleil] [en soldes].","I also need dry socks, a hat, and sunglasses on sale."],[131,5,"5B. Weather & Shopping","[Quelle est votre taille] ? [C'est trop grand ou trop petit], [où est la cabine pour essayer] ?","What is your size? It's too big or too small, where is the fitting room to try on?"],[132,5,"5C. Health & Emergencies","[Je ne me sens pas bien du tout], [je suis malade, fatigué(e), et j'ai de la fièvre].","I don't feel well at all, I am sick, tired, and I have a fever."],[133,5,"5C. Health & Emergencies","[J'ai très mal à la tête, à la gorge] [et au ventre] [depuis hier soir].","I have a bad ache in my head, throat, and stomach since yesterday evening."],[134,5,"5C. Health & Emergencies","[Bonjour monsieur le pharmacien], [avez-vous un médicament contre le rhume et la douleur] [sans ordonnance] ?","Hello Mr. Pharmacist, do you have a medicine against a cold and pain without a prescription?"],[135,5,"5C. Health & Emergencies","[Je suis tombé(e) dans la rue] [et je me suis blessé(e) au bras, à la main, à la jambe, et au pied].","I fell in the street and I injured my arm, hand, leg, and foot."],[136,5,"5C. Health & Emergencies","[Il me faut un pansement, de la crème solaire], [et quelque chose pour mes yeux et mes dents].","I need a bandage, sunscreen, and something for my eyes and my teeth."],[137,5,"5C. Health & Emergencies","[C'est une urgence médicale grave] [avec le cœur et du sang], [appelez un médecin ou l'hôpital] !","It is a serious medical emergency with the heart and blood, call a doctor or the hospital!"],[138,5,"5C. Health & Emergencies","[Au secours, attention] ! [Quelqu'un a volé mon téléphone portable] [et mon sac] !","Help, watch out! Someone stole my cell phone and my bag!"],[139,5,"5C. Health & Emergencies","[Où est le commissariat de police] [et l'ambassade américaine] [pour déclarer un vol] ?","Where is the police station and the American embassy to report a theft?"],[140,5,"5C. Health & Emergencies","[Ne vous inquiétez pas, j'ai une assurance voyage] [et mon numéro de téléphone est écrit ici].","Don't worry, I have travel insurance and my phone number is written here."],[141,6,"6A. Numbers & Prices","[Le code de la porte est zéro, un, deux, trois, quatre], [cinq, six, sept, huit, neuf, dix].","The door code is 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10."],[142,6,"6A. Numbers & Prices","[Le rendez-vous est entre onze heures, douze heures (midi)], [treize, quatorze, quinze, ou seize heures].","The appointment is between 11:00, 12:00 (noon), 13:00 (1 PM), 14:00 (2 PM), 15:00 (3 PM), or 16:00 (4 PM)."],[143,6,"6A. Numbers & Prices","[Ça coûte dix-sept, dix-huit, dix-neuf, ou vingt euros] [et trente, quarante, ou cinquante centimes].","It costs 17, 18, 19, or 20 euros and 30, 40, or 50 cents."],[144,6,"6A. Numbers & Prices","[Le train numéro soixante] [ou soixante-dix (soixante-et-onze)] [arrive dans quinze minutes].","Train number 60 or 70 (71) arrives in 15 minutes."],[145,6,"6A. Numbers & Prices","[La chambre coûte quatre-vingts] [ou quatre-vingt-dix (quatre-vingt-onze)] [à cent euros la nuit].","The room costs 80 or 90 (91) to 100 euros a night."],[146,6,"6A. Numbers & Prices","[Il y a plus de mille personnes ici], [et des millions d'habitants dans cette grande ville].","There are more than 1,000 people here, and millions of inhabitants in this big city."],[147,6,"6A. Numbers & Prices","[Il est huit heures et quart], [neuf heures et demie], [ou dix heures moins le quart].","It is 8:15, 9:30, or 9:45 (ten o'clock minus a quarter)."],[148,6,"6A. Numbers & Prices","[Nous avons marché cinq kilomètres] [pendant une demi-heure] [et bu un litre d'eau].","We walked five kilometers for half an hour and drank a liter of water."],[149,6,"6A. Numbers & Prices","[J'ai mangé la moitié de la boîte], [et il reste vingt pour cent de batterie] [sur mon chargeur].","I ate half of the box, and there is 20 percent battery left on my charger."],[150,6,"6A. Numbers & Prices","[Cette valise est deux fois plus lourde] [que l'autre qui est beaucoup plus légère] [et vide].","This suitcase is two times heavier than the other which is much lighter and empty."],[151,6,"6B. Calendar & Connectors","[Le magasin est ouvert lundi, mardi, mercredi, jeudi, et vendredi], [mais fermé samedi et dimanche].","The store is open Monday, Tuesday, Wednesday, Thursday, and Friday, but closed Saturday and Sunday."],[152,6,"6B. Calendar & Connectors","[En janvier, février, et mars] [les journées sont courtes], [mais en avril, mai, et juin] [elles sont longues].","In January, February, and March the days are short, but in April, May, and June they are long."],[153,6,"6B. Calendar & Connectors","[En juillet et en août tout le monde part en vacances], [puis rentre en septembre et octobre].","In July and August everyone leaves on vacation, then returns in September and October."],[154,6,"6B. Calendar & Connectors","[Nous préparons notre prochain voyage] [pour novembre ou décembre] [avant la fin de l'année].","We are preparing our next trip for November or December before the end of the year."],[155,6,"6B. Calendar & Connectors","[Attention, demain est un jour férié national], [donc tous les bureaux et les banques sont fermés].","Careful, tomorrow is a national public holiday, so all the offices and banks are closed."],[156,6,"6B. Calendar & Connectors","[Même si c'est difficile au début], [ça devient plus facile et naturel] [chaque jour].","Even if it is difficult at the beginning, it becomes easier and more natural every day."],[157,6,"6B. Calendar & Connectors","[Au lieu de prendre le métro bondé], [on a décidé de marcher] [grâce au beau temps].","Instead of taking the crowded metro, we decided to walk thanks to the nice weather."],[158,6,"6B. Calendar & Connectors","[Tout est prêt sauf mes chaussures], [pourtant je suis sûr(e) de les avoir mises] [près du lit].","Everything is ready except my shoes, however I am sure I put them near the bed."],[159,6,"6B. Calendar & Connectors","[C'était une expérience unique, drôle, et intéressante], [bien meilleure que ce que j'espérais] !","It was a unique, funny, and interesting experience, much better than what I hoped for!"],[160,6,"6B. Calendar & Connectors","[Merci infiniment pour cet accueil merveilleux], [j'espère revenir très bientôt en France] !","Thank you infinitely for this wonderful welcome, I hope to come back very soon to France!"]],"REMIX_SLOTS":{"slot1":[{"fr":"Excusez-moi,","en":"Excuse me,"},{"fr":"Bonjour monsieur,","en":"Hello sir,"},{"fr":"Bonsoir madame,","en":"Good evening ma'am,"},{"fr":"Pardon, je suis désolé,","en":"Pardon, I am sorry,"},{"fr":"En fait,","en":"Actually,"},{"fr":"Du coup,","en":"So / As a result,"},{"fr":"S'il vous plaît,","en":"Please,"},{"fr":"Attendez un instant,","en":"Wait a moment,"}],"slot2":[{"fr":"je voudrais","en":"I would like to"},{"fr":"est-ce qu'on peut","en":"can we"},{"fr":"j'ai vraiment envie de","en":"I really feel like"},{"fr":"j'ai besoin de","en":"I need to"},{"fr":"je dois absolument","en":"I really must"},{"fr":"il faut","en":"it is necessary to"},{"fr":"on va","en":"we are going to"},{"fr":"pouvez-vous","en":"can you"}],"slot3":[{"fr":"réserver une table pour deux personnes","en":"book a table for two people"},{"fr":"payer l'addition par carte bancaire","en":"pay the bill by bank card"},{"fr":"acheter un billet aller-retour pour Lyon","en":"buy a round-trip ticket to Lyon"},{"fr":"laisser nos bagages lourds à l'accueil","en":"leave our heavy luggage at reception"},{"fr":"commander une carafe d'eau plate gratuite","en":"order a free pitcher of tap water"},{"fr":"goûter un plat typique de la région","en":"taste a typical dish of the region"},{"fr":"trouver la station de métro la plus proche","en":"find the closest metro station"},{"fr":"changer notre réservation d'hôtel","en":"change our hotel reservation"},{"fr":"boire un café en terrasse au soleil","en":"drink a coffee on the patio in the sun"}],"slot4":[{"fr":"tout de suite.","en":"right away."},{"fr":"ce soir, s'il vous plaît.","en":"tonight, please."},{"fr":"demain matin très tôt.","en":"tomorrow morning very early."},{"fr":"avant de partir à l'aéroport.","en":"before leaving for the airport."},{"fr":"si c'est possible.","en":"if it's possible."},{"fr":"pendant quelques heures.","en":"for a few hours."},{"fr":"parce qu'il y a une grève aujourd'hui.","en":"because there is a strike today."}]},"MODULE_METADATA":[{"id":1,"name":"Conversational Control Panel","range":"Phrases 1–25","total":25,"words":"120+ words"},{"id":2,"name":"The Modal Power Engine","range":"Phrases 26–50","total":25,"words":"140+ words"},{"id":3,"name":"Transit, Directions & Navigation","range":"Phrases 51–80","total":30,"words":"140+ words"},{"id":4,"name":"Dining, Cafés, Bakeries & Markets","range":"Phrases 81–115","total":35,"words":"160+ words"},{"id":5,"name":"Socializing, Weather & Emergencies","range":"Phrases 116–140","total":25,"words":"140+ words"},{"id":6,"name":"Numbers, Calendar, Time & Quantities","range":"Phrases 141–160","total":20,"words":"100+ words"}]};
+  const DE_DATA = {"MODULE_METADATA":[{"id":1,"name":"Conversational Control Panel","range":"Phrases 1–25","total":25,"words":"125+ words"},{"id":2,"name":"Modal Verbs & Satzklammer Engine","range":"Phrases 26–50","total":25,"words":"145+ words"},{"id":3,"name":"Transit, Bahn, Streets & Hotels","range":"Phrases 51–80","total":30,"words":"150+ words"},{"id":4,"name":"Bäckerei, Café, Biergarten & Dining","range":"Phrases 81–115","total":35,"words":"165+ words"},{"id":5,"name":"Socializing, Weather & Emergencies","range":"Phrases 116–140","total":25,"words":"140+ words"},{"id":6,"name":"Numbers, Clock Time & Connectors","range":"Phrases 141–160","total":20,"words":"110+ words"}],"REMIX_SLOTS":{"slot1":[{"text":"Entschuldigung,","en":"Excuse me,"},{"text":"Guten Tag,","en":"Good day,"},{"text":"Guten Abend,","en":"Good evening,"},{"text":"Verzeihung,","en":"Pardon me,"},{"text":"Sagen Sie mal,","en":"Tell me,"},{"text":"Ach übrigens,","en":"Oh by the way,"},{"text":"Moment mal,","en":"Wait a moment,"},{"text":"Bitte schön,","en":"If you please,"}],"slot2":[{"text":"ich möchte","en":"I would like to"},{"text":"wir möchten","en":"we would like to"},{"text":"ich würde gern","en":"I'd really like to"},{"text":"ich muss","en":"I need to"},{"text":"wir müssen","en":"we must"},{"text":"ich kann","en":"I can"},{"text":"wir können","en":"we can"},{"text":"man sollte","en":"one ought to"}],"slot3":[{"text":"heute Abend","en":"tonight"},{"text":"morgen früh","en":"tomorrow morning"},{"text":"sofort","en":"right away"},{"text":"wenn möglich","en":"if possible"},{"text":"für zwei Personen","en":"for two people"},{"text":"mit Karte","en":"by card"},{"text":"noch heute","en":"still today"},{"text":"in der Innenstadt","en":"downtown"},{"text":"ganz kurz","en":"very briefly"}],"slot4":[{"text":"einen Tisch reservieren.","en":"reserve a table."},{"text":"die Rechnung bezahlen.","en":"pay the bill."},{"text":"eine Fahrkarte nach München kaufen.","en":"buy a train ticket to Munich."},{"text":"unsere Koffer hier lassen.","en":"leave our suitcases here."},{"text":"einen Kaffee zum Mitnehmen bestellen.","en":"order a coffee to go."},{"text":"die nächste U-Bahn-Station finden.","en":"find the nearest subway station."},{"text":"eine typische Spezialität probieren.","en":"try a local specialty."}]},"PHRASES_160":[[1,1,"1A. Social Openers","[Guten Morgen] / [Guten Tag], [wie geht es Ihnen] [heute]?","Good morning / good day, how are you doing today?"],[2,1,"1A. Social Openers","[Hallo], [wie geht's dir]? [Mir geht es gut], [danke der Nachfrage].","Hi, how are you? I'm doing well, thanks for asking."],[3,1,"1A. Social Openers","[Freut mich sehr], [Sie kennenzulernen], [ich heiße] [...].","Very pleased to meet you, my name is [...]."],[4,1,"1A. Social Openers","[Entschuldigung], [haben Sie] [einen kurzen Moment] [Zeit]?","Excuse me, do you have a quick moment?"],[5,1,"1A. Social Openers","[Vielen Dank] [für Ihre Hilfe], [das ist wirklich] [sehr nett von Ihnen].","Many thanks for your help, that is really very kind of you."],[6,1,"1A. Social Openers","[Bitte schön] / [Gern geschehen], [kein Problem] [überhaupt]!","You're welcome / gladly, no problem at all!"],[7,1,"1A. Social Openers","[Es tut mir sehr leid], [ich bin leider] [etwas zu spät].","I am very sorry, I am unfortunately a bit late."],[8,1,"1A. Social Openers","[Auf Wiedersehen], [einen schönen Tag noch] [und bis bald]!","Goodbye, have a great rest of the day and see you soon!"],[9,1,"1B. Conversational Repair","[Tut mir leid], [ich lerne noch Deutsch] [und spreche es] [erst ein bisschen].","Sorry, I am still learning German and only speak a little."],[10,1,"1B. Conversational Repair","[Könnten Sie das bitte] [noch einmal] [etwas langsamer] [wiederholen]?","Could you please repeat that one more time a bit more slowly?"],[11,1,"1B. Conversational Repair","[Ich habe das leider] [nicht ganz verstanden]; [was bedeutet] [dieses Wort]?","I didn't quite catch that unfortunately; what does this word mean?"],[12,1,"1B. Conversational Repair","[Wie sagt man] [das genau] [auf Deutsch] [im Alltag]?","How do you say that exactly in everyday German?"],[13,1,"1B. Conversational Repair","[Wie schreibt man] [diesen Namen]? [Können Sie ihn] [buchstabieren]?","How do you spell this name? Can you spell it out?"],[14,1,"1B. Conversational Repair","[Sprechen Sie vielleicht] [Englisch], [oder bleiben wir] [lieber bei Deutsch]?","Do you perhaps speak English, or should we rather stick to German?"],[15,1,"1B. Conversational Repair","[Moment mal bitte], [ich schaue das] [kurz auf meinem Handy] [nach].","Hold on a second please, I'll look that up quickly on my phone."],[16,1,"1B. Conversational Repair","[Genau], [jetzt verstehe ich], [alles klar] [und herzlichen Dank]!","Exactly, now I understand, all clear and many thanks!"],[17,1,"1B. Conversational Repair","[Meinen Sie damit] [diese Richtung], [oder habe ich] [etwas verwechselt]?","Do you mean this direction by that, or did I mix something up?"],[18,1,"1C. Questions & Negation","[Was ist das] [da drüben], [und wofür] [braucht man es]?","What is that over there, and what is it used for?"],[19,1,"1C. Questions & Negation","[Wer ist] [heute zuständig], [und wo finde ich] [diese Person]?","Who is in charge today, and where can I find this person?"],[20,1,"1C. Questions & Negation","[Wann beginnt] [die Führung], [und wie lange] [dauert sie ungefähr]?","When does the tour start, and roughly how long does it last?"],[21,1,"1C. Questions & Negation","[Warum ist] [der Eingang geschlossen]? [Gibt es heute] [eine Änderung]?","Why is the entrance closed? Is there a change today?"],[22,1,"1C. Questions & Negation","[Ich habe leider] [keine Ahnung], [aber ich frage] [gern mal nach].","I have no idea unfortunately, but I'll gladly ask around."],[23,1,"1C. Questions & Negation","[Nein danke], [ich brauche heute] [keine Tüte] [und keinen Beleg].","No thanks, I don't need a bag or a receipt today."],[24,1,"1C. Questions & Negation","[Das macht nichts], [es ist wirklich] [nicht so schlimm]!","That doesn't matter, it really isn't that bad!"],[25,1,"1C. Questions & Negation","[Stimmt das wirklich], [oder habe ich] [das falsch gelesen]?","Is that really true, or did I misread that?"],[26,2,"2A. Desire (möchten / wollen)","[Ich möchte gern] [einen ruhigen Platz] [am Fenster] [reservieren].","I would like to reserve a quiet seat by the window."],[27,2,"2A. Desire (möchten / wollen)","[Wir möchten heute] [die Altstadt] [in Ruhe zu Fuß] [erkunden].","We would like to explore the old town peacefully on foot today."],[28,2,"2A. Desire (möchten / wollen)","[Ich habe große Lust], [heute Abend] [typisch deutsch] [zu essen].","I really feel like eating typical German food tonight."],[29,2,"2A. Desire (möchten / wollen)","[Willst du lieber] [hier bleiben], [oder sollen wir] [weitergehen]?","Do you want to stay here instead, or should we move on?"],[30,2,"2A. Desire (möchten / wollen)","[Sie wollen morgen] [ganz früh] [an den See] [fahren].","They want to drive to the lake very early tomorrow."],[31,2,"2A. Desire (möchten / wollen)","[Ich würde sehr gern] [noch ein bisschen] [länger hier] [bleiben].","I would very much like to stay here a little bit longer."],[32,2,"2B. Ability & Permission (können / dürfen)","[Kann ich bitte] [kurz mein Handy] [an dieser Steckdose] [aufladen]?","Can I please briefly charge my phone at this outlet?"],[33,2,"2B. Ability & Permission (können / dürfen)","[Können wir hier] [mit Kreditkarte] [oder nur bar] [bezahlen]?","Can we pay by credit card here, or only in cash?"],[34,2,"2B. Ability & Permission (können / dürfen)","[Könnten Sie mir] [auf der Karte] [den kürzesten Weg] [zeigen]?","Could you show me the shortest route on the map?"],[35,2,"2B. Ability & Permission (können / dürfen)","[Darf man hier] [Fotos machen], [oder ist das] [nicht erlaubt]?","Is one allowed to take photos here, or is that not permitted?"],[36,2,"2B. Ability & Permission (können / dürfen)","[Ich kann leider] [heute Abend] [doch nicht] [mitkommen].","Unfortunately I can't come along tonight after all."],[37,2,"2B. Ability & Permission (können / dürfen)","[Man kann das] [sehr bequem] [online im Voraus] [buchen].","One can book that very conveniently online in advance."],[38,2,"2C. Need & Obligation (müssen / sollen / brauchen)","[Ich muss unbedingt] [vor achtzehn Uhr] [am Bahnhof] [sein].","I absolutely have to be at the train station before 6 PM."],[39,2,"2C. Need & Obligation (müssen / sollen / brauchen)","[Muss man hier] [im Voraus reservieren], [oder geht es] [auch spontan]?","Do you have to reserve in advance here, or does walk-in work too?"],[40,2,"2C. Need & Obligation (müssen / sollen / brauchen)","[Ich brauche dringend] [einen Geldautomaten] [in der Nähe] [von hier].","I urgently need an ATM near here."],[41,2,"2C. Need & Obligation (müssen / sollen / brauchen)","[Soll ich das] [jetzt gleich] [oder erst später] [erledigen]?","Should I take care of that right now or only later?"],[42,2,"2C. Need & Obligation (müssen / sollen / brauchen)","[Wir müssen nicht] [hetzen], [wir haben noch] [genug Zeit].","We don't have to rush, we still have plenty of time."],[43,2,"2C. Need & Obligation (müssen / sollen / brauchen)","[Es lohnt sich wirklich], [das Museum] [am frühen Morgen] [zu besuchen].","It is really worth visiting the museum in the early morning."],[44,2,"2D. Past (Perfekt), Separable Verbs & weil","[Gestern bin ich] [mit dem Zug] [in Berlin] [angekommen].","Yesterday I arrived in Berlin by train."],[45,2,"2D. Past (Perfekt), Separable Verbs & weil","[Wir haben heute] [schon viel gesehen] [und ausgezeichnet] [gegessen].","We have already seen a lot today and eaten excellently."],[46,2,"2D. Past (Perfekt), Separable Verbs & weil","[Morgen früh] [fahren wir weiter] [und schauen uns] [die Burg an].","Tomorrow morning we travel onward and check out the castle."],[47,2,"2D. Past (Perfekt), Separable Verbs & weil","[Ich nehme das] [lieber mit], [weil es später] [regnen könnte].","I'd rather take that along, because it might rain later."],[48,2,"2D. Past (Perfekt), Separable Verbs & weil","[Der Laden macht] [um neun Uhr auf] [und um zwanzig Uhr] [wieder zu].","The shop opens at 9 o'clock and closes again at 8 PM."],[49,2,"2D. Past (Perfekt), Separable Verbs & weil","[Ich wollte eigentlich] [noch anrufen], [aber mein Akku] [war leer].","I actually wanted to call, but my battery was dead."],[50,2,"2D. Past (Perfekt), Separable Verbs & weil","[Wenn alles klappt], [treffen wir uns] [später direkt] [vor dem Kino].","If everything works out, we'll meet later right in front of the cinema."],[51,3,"3A. Streets & Landmarks","[Entschuldigung], [wie komme ich] [am besten zu Fuß] [zum Marktplatz]?","Excuse me, what's the best way to walk to the market square?"],[52,3,"3A. Streets & Landmarks","[Gehen Sie einfach] [immer geradeaus] [und dann an der Ampel] [nach links].","Just go straight ahead and then left at the traffic light."],[53,3,"3A. Streets & Landmarks","[Biegen Sie] [an der zweiten Kreuzung] [rechts ab], [dann sehen Sie es].","Turn right at the second intersection, then you'll see it."],[54,3,"3A. Streets & Landmarks","[Die Apotheke liegt] [direkt gegenüber] [vom Rathaus] [neben der Bank].","The pharmacy is right across from city hall next to the bank."],[55,3,"3A. Streets & Landmarks","[Ist es weit] [von hier], [oder schafft man das] [in zehn Minuten]?","Is it far from here, or can you make it in ten minutes?"],[56,3,"3A. Streets & Landmarks","[Ich habe mich leider] [ein bisschen verlaufen]; [wo genau] [sind wir hier]?","I got a bit lost unfortunately; where exactly are we right here?"],[57,3,"3A. Streets & Landmarks","[Gehen Sie über] [die kleine Brücke] [und folgen Sie] [den Schildern].","Go over the small bridge and follow the signs."],[58,3,"3A. Streets & Landmarks","[Wo ist bitte] [die nächste] [öffentliche Toilette] [in der Nähe]?","Where is the nearest public restroom nearby please?"],[59,3,"3A. Streets & Landmarks","[Gibt es hier] [einen schönen Park] [oder eine gute] [Aussicht]?","Is there a nice park or a good view around here?"],[60,3,"3A. Streets & Landmarks","[Ich suche] [diese Adresse]; [ist das noch] [in diesem Viertel]?","I'm looking for this address; is that still in this neighborhood?"],[61,3,"3B. Trains, U-Bahn & Flights","[Einmal hin und zurück] [nach Hamburg], [zweite Klasse], [bitte].","One round-trip ticket to Hamburg, second class, please."],[62,3,"3B. Trains, U-Bahn & Flights","[Von welchem Gleis] [fährt der ICE] [nach Frankfurt] [ab]?","From which platform does the ICE train to Frankfurt depart?"],[63,3,"3B. Trains, U-Bahn & Flights","[Muss ich unterwegs] [umsteigen], [oder ist das] [eine Direktverbindung]?","Do I have to transfer along the way, or is that a direct connection?"],[64,3,"3B. Trains, U-Bahn & Flights","[Entschuldigung], [hat der Zug] [schon wieder] [zwanzig Minuten Verspätung]?","Excuse me, is the train delayed by twenty minutes again?"],[65,3,"3B. Trains, U-Bahn & Flights","[Gilt das Deutschlandticket] [in diesem Zug], [oder nur] [im Regionalverkehr]?","Is the Deutschlandticket valid on this train, or only on regional transit?"],[66,3,"3B. Trains, U-Bahn & Flights","[Welche U-Bahn-Linie] [fährt direkt] [zum Hauptbahnhof] [und wie oft]?","Which subway line goes straight to the central station and how often?"],[67,3,"3B. Trains, U-Bahn & Flights","[Muss ich die Fahrkarte] [vor der Fahrt] [am Automaten] [entwerten]?","Do I need to validate the ticket at the machine before riding?"],[68,3,"3B. Trains, U-Bahn & Flights","[Verzeihung], [ist dieser Platz] [noch frei], [oder ist er] [reserviert]?","Excuse me, is this seat still free, or is it reserved?"],[69,3,"3B. Trains, U-Bahn & Flights","[Bei welcher Haltestelle] [muss ich aussteigen], [um zum Flughafen] [zu kommen]?","At which stop do I need to get off to get to the airport?"],[70,3,"3B. Trains, U-Bahn & Flights","[Ich habe leider] [meinen Anschlusszug verpasst]; [wann fährt] [der nächste]?","I missed my connecting train unfortunately; when does the next one leave?"],[71,3,"3B. Trains, U-Bahn & Flights","[Wo kann ich] [mein Gepäck aufgeben] [und durch die] [Sicherheitskontrolle]?","Where can I check my luggage and go through security?"],[72,3,"3B. Trains, U-Bahn & Flights","[Könnten Sie mich bitte] [an dieser Ecke] [rauslassen]? [Danke sehr]!","Could you please drop me off at this corner? Thank you very much!"],[73,3,"3C. Hotels & Check-in","[Guten Tag], [ich habe eine Reservierung] [auf den Namen] [Müller].","Good day, I have a reservation under the name Müller."],[74,3,"3C. Hotels & Check-in","[Ist das Zimmer] [schon fertig], [oder können wir] [die Koffer unterstellen]?","Is the room ready yet, or can we store our suitcases?"],[75,3,"3C. Hotels & Check-in","[Ab wann gibt es] [morgens Frühstück], [und ist es] [im Preis inbegriffen]?","From what time is breakfast served in the morning, and is it included in the price?"],[76,3,"3C. Hotels & Check-in","[Wie lautet bitte] [das WLAN-Passwort] [für die Gäste] [im Hotel]?","What is the Wi-Fi password for guests in the hotel please?"],[77,3,"3C. Hotels & Check-in","[Die Heizung] / [Die Klimaanlage] [funktioniert leider] [in unserem Zimmer nicht].","The heating / air conditioning is unfortunately not working in our room."],[78,3,"3C. Hotels & Check-in","[Könnten wir noch] [ein zusätzliches Kissen] [und zwei Handtücher] [bekommen]?","Could we get one extra pillow and two towels?"],[79,3,"3C. Hotels & Check-in","[Bis wie viel Uhr] [müssen wir morgen] [spätestens] [auschecken]?","By what time at the latest do we have to check out tomorrow?"],[80,3,"3C. Hotels & Check-in","[Wir möchten gern] [auschecken]; [könnten Sie uns] [ein Taxi rufen]?","We would like to check out; could you call us a taxi?"],[81,4,"4A. Bäckerei & Café","[Guten Morgen], [ich hätte gern] [zwei Vollkornbrötchen] [und eine Laugenbrezel].","Good morning, I'd like two whole-grain rolls and a pretzel."],[82,4,"4A. Bäckerei & Café","[Einen großen Cappuccino] [mit Hafermilch], [bitte zum Mitnehmen].","One large cappuccino with oat milk, to go please."],[83,4,"4A. Bäckerei & Café","[Zum Hieressen] [oder zum Mitnehmen]? [Zum Hieressen], [bitte sehr].","For here or to go? For here, please."],[84,4,"4A. Bäckerei & Café","[Ein Stück Apfelstrudel] [mit Vanillesoße] [und einen Filterkaffee], [bitte].","A slice of apple strudel with vanilla sauce and a drip coffee, please."],[85,4,"4A. Bäckerei & Café","[Haben Sie auch] [koffeinfreien Kaffee] [oder einen heißen] [Kräutertee]?","Do you also have decaf coffee or a hot herbal tea?"],[86,4,"4A. Bäckerei & Café","[Eine große Apfelschorle] [und ein Glas] [stilles Wasser], [bitte].","A large sparkling apple spritzer and a glass of still water, please."],[87,4,"4A. Bäckerei & Café","[Mit Kohlensäure] [oder still]? [Lieber still], [ohne Eiswürfel].","Sparkling or still? Rather still, without ice cubes."],[88,4,"4A. Bäckerei & Café","[Kommt da noch] [Pfand auf den Becher], [wenn ich ihn] [mitnehme]?","Is there a deposit on the cup if I take it to go?"],[89,4,"4A. Bäckerei & Café","[Kann man hier] [draußen im Garten] [sitzen], [oder ist es] [zu windig]?","Can one sit outside in the garden here, or is it too windy?"],[90,4,"4A. Bäckerei & Café","[Entschuldigung], [haben Sie noch] [frische Franzbrötchen] [oder Croissants]?","Excuse me, do you still have fresh cinnamon pastries or croissants?"],[91,4,"4B. Restaurant & Biergarten","[Guten Abend], [haben Sie noch] [einen Tisch für zwei] [draußen frei]?","Good evening, do you still have a table for two free outside?"],[92,4,"4B. Restaurant & Biergarten","[Könnten wir bitte] [die Speisekarte] [und die Getränkekarte] [bekommen]?","Could we please get the food menu and the drink menu?"],[93,4,"4B. Restaurant & Biergarten","[Was können Sie] [uns heute] [als Tagesgericht] [empfehlen]?","What can you recommend to us as today's daily special?"],[94,4,"4B. Restaurant & Biergarten","[Als Vorspeise] [nehme ich] [die Kürbissuppe] [mit frischem Brot].","As a starter I'll take the pumpkin soup with fresh bread."],[95,4,"4B. Restaurant & Biergarten","[Als Hauptgericht] [hätte ich gern] [die Käsespätzle] [mit einem Beilagensalat].","As a main dish I'd like the cheese spaetzle with a side salad."],[96,4,"4B. Restaurant & Biergarten","[Ich bin Vegetarier] / [Vegetarierin]; [welche Gerichte] [sind ohne Fleisch]?","I am vegetarian; which dishes are without meat?"],[97,4,"4B. Restaurant & Biergarten","[Ich habe eine Allergie] [gegen Nüsse]; [ist in dieser Soße] [etwas drin]?","I have a nut allergy; is there any in this sauce?"],[98,4,"4B. Restaurant & Biergarten","[Für mich bitte] [ein kleines Helles] [und ein alkoholfreies] [Weizenbier].","For me please a small Helles lager and a non-alcoholic wheat beer."],[99,4,"4B. Restaurant & Biergarten","[Könnten wir noch] [eine Karaffe Leitungswasser] [für den Tisch] [haben]?","Could we also have a carafe of tap water for the table?"],[100,4,"4B. Restaurant & Biergarten","[Ist das Gericht] [sehr scharf], [oder eher] [mild gewürzt]?","Is the dish very spicy, or rather mildly seasoned?"],[101,4,"4B. Restaurant & Biergarten","[Das hat wirklich] [hervorragend geschmeckt] — [ein großes Kompliment] [an die Küche]!","That tasted truly outstanding — big compliments to the kitchen!"],[102,4,"4B. Restaurant & Biergarten","[Zahlen bitte]! [Geht es zusammen], [oder lieber] [getrennt]?","Check please! Together, or separate?"],[103,4,"4B. Restaurant & Biergarten","[Machen Sie bitte] [fünfunddreißig Euro] — [stimmt so], [vielen Dank]!","Make it thirty-five euros please — keep the change, thank you!"],[104,4,"4B. Restaurant & Biergarten","[Entschuldigung], [ich glaube], [hier fehlt noch] [mein zweites Getränk].","Excuse me, I think my second drink is still missing here."],[105,4,"4C. Markets & Groceries","[Ich hätte gern] [zweihundert Gramm] [von diesem Bergkäse], [am Stück bitte].","I'd like two hundred grams of this mountain cheese, in one piece please."],[106,4,"4C. Markets & Groceries","[Sind diese Erdbeeren] [aus der Region] [und schon schön] [süß]?","Are these strawberries local and already nice and sweet?"],[107,4,"4C. Markets & Groceries","[Darf ich vorher] [ein kleines Stück] [davon probieren]?","May I taste a small piece of that beforehand?"],[108,4,"4C. Markets & Groceries","[Ein halbes Kilo] [Kartoffeln] [und einen Bund] [frische Petersilie], [bitte].","Half a kilo of potatoes and a bunch of fresh parsley, please."],[109,4,"4C. Markets & Groceries","[Sonst noch etwas]? [Nein danke], [das wär's dann] [für heute]!","Anything else? No thanks, that'll be all for today!"],[110,4,"4C. Markets & Groceries","[Wo finde ich] [im Supermarkt] [die Hafermilch] [und das Olivenöl]?","Where do I find oat milk and olive oil in the supermarket?"],[111,4,"4C. Markets & Groceries","[Wo steht hier] [der Pfandautomat] [für die leeren] [Flaschen]?","Where is the bottle-deposit return machine for empty bottles here?"],[112,4,"4C. Markets & Groceries","[Akzeptieren Sie] [EC-Karte / Kreditkarte], [oder nur] [Barzahlung]?","Do you accept debit/credit card, or cash only?"],[113,4,"4C. Markets & Groceries","[Ich habe meine eigene] [Stofftasche dabei], [danke sehr]!","I brought my own cloth bag, thank you very much!"],[114,4,"4C. Markets & Groceries","[Haben die Geschäfte] [am Sonntag] [alle geschlossen] [in Deutschland]?","Are all the shops closed on Sunday in Germany?"],[115,4,"4C. Markets & Groceries","[Könnten Sie mir] [bitte noch] [den Kassenbon] [mitgeben]?","Could you please give me the receipt too?"],[116,5,"5A. Small Talk & Culture","[Woher kommen Sie] [ursprünglich], [und leben Sie schon lange] [hier]?","Where are you originally from, and have you lived here long?"],[117,5,"5A. Small Talk & Culture","[Ich komme aus] [den USA] [und bin zum ersten Mal] [in dieser Stadt].","I'm from the US and it's my first time in this city."],[118,5,"5A. Small Talk & Culture","[Mir gefällt] [die Atmosphäre hier] [wirklich außergewöhnlich] [gut]!","I like the atmosphere here extraordinarily much!"],[119,5,"5A. Small Talk & Culture","[Was machen Sie] [beruflich], [wenn ich fragen] [darf]?","What do you do for work, if I may ask?"],[120,5,"5A. Small Talk & Culture","[Haben Sie einen Geheimtipp], [wo Einheimische] [gern abends hingehen]?","Do you have an insider tip for where locals like to go in the evening?"],[121,5,"5A. Small Talk & Culture","[Wollen wir uns] [morgen Nachmittag] [auf einen Kaffee] [treffen]?","Shall we meet for a coffee tomorrow afternoon?"],[122,5,"5A. Small Talk & Culture","[Zum Wohl] / [Prost]! [Auf einen wunderbaren] [Abend zusammen]!","Cheers! To a wonderful evening together!"],[123,5,"5A. Small Talk & Culture","[Kein Stress], [wir können das] [ganz entspannt] [angehen].","No stress, we can take this completely relaxed."],[124,5,"5A. Small Talk & Culture","[Ich wünsche Ihnen] [ein erholsames Wochenende] [und alles Gute]!","I wish you a restful weekend and all the best!"],[125,5,"5B. Weather & Shopping","[Heute ist es] [ziemlich frisch] [und es sieht nach] [Regen aus].","Today it's pretty chilly and it looks like rain."],[126,5,"5B. Weather & Shopping","[Zum Glück scheint] [endlich wieder] [die Sonne] [nach dem Gewitter]!","Luckily the sun is finally shining again after the thunderstorm!"],[127,5,"5B. Weather & Shopping","[Ich schaue mich] [erstmal nur um], [danke für die] [Hilfe].","I'm just browsing for now, thanks for the help."],[128,5,"5B. Weather & Shopping","[Darf ich diese Jacke] [kurz anprobieren]? [Wo sind] [die Umkleidekabinen]?","May I try this jacket on briefly? Where are the fitting rooms?"],[129,5,"5B. Weather & Shopping","[Haben Sie das] [vielleicht eine Nummer] [größer oder kleiner]?","Do you perhaps have that one size larger or smaller?"],[130,5,"5B. Weather & Shopping","[Das passt perfekt], [ich nehme es]! [Ist es im] [Angebot]?","That fits perfectly, I'll take it! Is it on sale?"],[131,5,"5B. Weather & Shopping","[Kann man das] [innerhalb von zwei Wochen] [bei Bedarf] [umtauschen]?","Can one exchange that within two weeks if needed?"],[132,5,"5C. Health & Emergencies","[Ich fühle mich] [heute nicht wohl]; [ich habe starke] [Kopfschmerzen].","I'm not feeling well today; I have a bad headache."],[133,5,"5C. Health & Emergencies","[Haben Sie etwas] [gegen Erkältung] [und Halsschmerzen] [ohne Rezept]?","Do you have something for a cold and sore throat without a prescription?"],[134,5,"5C. Health & Emergencies","[Wie oft am Tag] [soll ich diese Tabletten] [nach dem Essen] [einnehmen]?","How many times a day should I take these tablets after meals?"],[135,5,"5C. Health & Emergencies","[Wo ist bitte] [die nächste Notdienst-Apotheke] [heute Abend]?","Where is the nearest after-hours pharmacy tonight please?"],[136,5,"5C. Health & Emergencies","[Hilfe, bitte]! [Rufen Sie schnell] [den Notarzt] [unter eins eins zwei]!","Help, please! Call an ambulance quickly at 112!"],[137,5,"5C. Health & Emergencies","[Ich habe leider] [meinen Reisepass] / [mein Portemonnaie] [verloren].","I have unfortunately lost my passport / my wallet."],[138,5,"5C. Health & Emergencies","[Wo ist hier] [die nächste Polizeiwache] [oder das Fundbüro]?","Where is the nearest police station or lost-and-found office here?"],[139,5,"5C. Health & Emergencies","[Ich bin allergisch] [gegen Penicillin]; [bitte notieren Sie] [das unbedingt].","I am allergic to penicillin; please be sure to note that down."],[140,5,"5C. Health & Emergencies","[Könnten Sie mir] [bitte helfen]? [Mein Handy hat] [keinen Empfang mehr].","Could you please help me? My phone has no signal anymore."],[141,6,"6A. Numbers & Prices","[Wie viel kostet] [das insgesamt]? [Das macht genau] [neunzehn Euro fünfzig].","How much does that cost in total? That comes to exactly €19.50."],[142,6,"6A. Numbers & Prices","[Eins, zwei, drei], [zehn, zwanzig], [fünfundvierzig] [und hundert].","One, two, three, ten, twenty, forty-five, and one hundred."],[143,6,"6A. Numbers & Prices","[Das ist mir] [ein bisschen zu teuer]; [haben Sie etwas] [Günstigeres]?","That is a bit too expensive for me; do you have something cheaper?"],[144,6,"6A. Numbers & Prices","[Könnten Sie bitte] [einen Fünfzig-Euro-Schein] [in Kleingeld] [wechseln]?","Could you please break a fifty-euro note into small change?"],[145,6,"6A. Numbers & Prices","[Ein Viertel], [die Hälfte], [ein ganzes Kilo] [und ein paar Stücke].","A quarter, half, a whole kilo, and a couple of pieces."],[146,6,"6A. Numbers & Prices","[Wie spät ist es]? [Es ist genau] [halb acht] [am Morgen].","What time is it? It is exactly 7:30 in the morning."],[147,6,"6A. Numbers & Prices","[Wir treffen uns] [um Viertel nach sechs] [oder Viertel vor sieben].","We'll meet at quarter past six or quarter to seven."],[148,6,"6A. Numbers & Prices","[Der Termin dauert] [ungefähr eineinhalb Stunden] [von zehn bis halb zwölf].","The appointment lasts about an hour and a half, from 10:00 to 11:30."],[149,6,"6A. Numbers & Prices","[Das ist im] [ersten Stock], [gleich die zweite Tür] [links].","That is on the first floor (2nd US), immediately the second door on the left."],[150,6,"6A. Numbers & Prices","[Im Eintrittspreis] [ist der Audioguide] [schon komplett] [enthalten].","The audio guide is already completely included in the admission price."],[151,6,"6B. Calendar & Connectors","[Heute ist Mittwoch], [der fünfzehnte Mai], [und morgen] [ist Feiertag].","Today is Wednesday, May 15th, and tomorrow is a public holiday."],[152,6,"6B. Calendar & Connectors","[Von Montag bis Freitag] [bin ich hier], [aber am Sonntag] [fliege ich zurück].","From Monday to Friday I'm here, but on Sunday I fly back."],[153,6,"6B. Calendar & Connectors","[Vor zwei Tagen] [war es noch kalt], [aber ab nächster Woche] [wird es warm].","Two days ago it was still cold, but starting next week it gets warm."],[154,6,"6B. Calendar & Connectors","[Zuerst trinken wir] [einen Kaffee], [dann gehen wir] [durch die Altstadt].","First we'll drink a coffee, then we'll walk through the old town."],[155,6,"6B. Calendar & Connectors","[Ich bin müde], [deshalb gehe ich] [heute schon früh] [ins Bett].","I am tired, therefore I'm going to bed early today."],[156,6,"6B. Calendar & Connectors","[Obwohl es regnet], [machen wir trotzdem] [einen schönen Spaziergang].","Although it's raining, we're taking a nice walk anyway."],[157,6,"6B. Calendar & Connectors","[Einerseits ist es] [sehr zentral], [andererseits aber] [auch wunderbar ruhig].","On the one hand it's very central, on the other hand wonderfully quiet too."],[158,6,"6B. Calendar & Connectors","[Außerdem wollte ich] [Ihnen noch sagen], [dass alles perfekt] [geklappt hat].","Moreover I wanted to tell you that everything worked out perfectly."],[159,6,"6B. Calendar & Connectors","[Im Großen und Ganzen] [war diese Reise] [eine unvergessliche] [Erfahrung].","All in all, this trip was an unforgettable experience."],[160,6,"6B. Calendar & Connectors","[Herzlichen Dank] [für die tolle Gastfreundschaft], [ich komme sehr gern] [wieder]!","Heartfelt thanks for the great hospitality, I will gladly come back again!"]]};
+  const IT_DATA = {"MODULE_METADATA":[{"id":1,"name":"Conversational Control Panel","range":"Phrases 1–25","total":25,"words":"125+ words"},{"id":2,"name":"The Modal & Tense Power Engine","range":"Phrases 26–50","total":25,"words":"145+ words"},{"id":3,"name":"Transit, Trenitalia, Streets & Hotels","range":"Phrases 51–80","total":30,"words":"150+ words"},{"id":4,"name":"Bar, Caffè, Trattoria & Mercato","range":"Phrases 81–115","total":35,"words":"165+ words"},{"id":5,"name":"Socializing, Weather & Emergencies","range":"Phrases 116–140","total":25,"words":"140+ words"},{"id":6,"name":"Numbers, Clock Time & Connectors","range":"Phrases 141–160","total":20,"words":"110+ words"}],"REMIX_SLOTS":{"slot1":[{"text":"Mi scusi,","en":"Excuse me,"},{"text":"Buongiorno,","en":"Good morning,"},{"text":"Buonasera,","en":"Good evening,"},{"text":"Senta,","en":"Listen / Excuse me,"},{"text":"Per favore,","en":"Please,"},{"text":"Allora,","en":"So / Well then,"},{"text":"Guardi,","en":"Look / You see,"},{"text":"Un attimo,","en":"Just a moment,"}],"slot2":[{"text":"vorrei","en":"I would like to"},{"text":"vorremmo","en":"we would like to"},{"text":"posso","en":"may I"},{"text":"possiamo","en":"can we"},{"text":"ho davvero voglia di","en":"I really feel like"},{"text":"ho bisogno di","en":"I need to"},{"text":"devo assolutamente","en":"I really must"},{"text":"mi piacerebbe","en":"I would love to"}],"slot3":[{"text":"prenotare un tavolo per due persone","en":"book a table for two people"},{"text":"pagare il conto con la carta","en":"pay the bill by card"},{"text":"comprare un biglietto andata e ritorno per Firenze","en":"buy a round-trip ticket to Florence"},{"text":"lasciare i bagagli alla reception","en":"leave our luggage at reception"},{"text":"prendere una bottiglia d'acqua frizzante","en":"get a bottle of sparkling water"},{"text":"provare un piatto tipico della zona","en":"try a typical dish of the area"},{"text":"trovare la fermata della metro più vicina","en":"find the nearest metro stop"},{"text":"cambiare la nostra prenotazione","en":"change our reservation"},{"text":"bere un caffè al banco","en":"drink an espresso at the counter"}],"slot4":[{"text":"subito, se possibile.","en":"right away, if possible."},{"text":"stasera, per favore.","en":"tonight, please."},{"text":"domani mattina presto.","en":"tomorrow morning early."},{"text":"prima di andare in stazione.","en":"before going to the station."},{"text":"per cortesia.","en":"kindly / please."},{"text":"per un paio d'ore.","en":"for a couple of hours."},{"text":"perché il treno è in ritardo.","en":"because the train is delayed."}]},"PHRASES_160":[[1,1,"1A. Social Openers","[Buongiorno] / [Buonasera], [come sta] [oggi]?","Good morning / good evening, how are you (formal) today?"],[2,1,"1A. Social Openers","[Ciao], [come va]? [Tutto bene], [grazie e tu]?","Hi, how's it going? All good, thanks and you?"],[3,1,"1A. Social Openers","[Piacere di conoscerla], [mi chiamo] [...] [e vengo dagli Stati Uniti].","Nice to meet you, my name is [...] and I'm from the US."],[4,1,"1A. Social Openers","[Mi scusi], [posso disturbarla] [solo un secondo]?","Excuse me, may I bother you for just a second?"],[5,1,"1A. Social Openers","[Grazie mille] [per la Sua disponibilità], [è davvero] [molto gentile]!","Thank you so much for your help, you are really very kind!"],[6,1,"1A. Social Openers","[Prego], [si figuri], [non c'è di che]!","You're welcome, don't mention it, it's nothing!"],[7,1,"1A. Social Openers","[Mi dispiace tanto] [per il ritardo], [c'era molto traffico]!","I am so sorry for the delay, there was heavy traffic!"],[8,1,"1A. Social Openers","[Arrivederci], [buona giornata] [e a presto]!","Goodbye, have a great day and see you soon!"],[9,1,"1B. Conversational Repair","[Scusi], [sto ancora imparando l'italiano] [e lo parlo] [solo un po'].","Sorry, I am still learning Italian and only speak it a little."],[10,1,"1B. Conversational Repair","[Può ripetere], [per favore], [un po' più lentamente]?","Can you repeat, please, a bit more slowly?"],[11,1,"1B. Conversational Repair","[Non ho capito bene]; [che cosa significa] [questa parola]?","I didn't quite understand; what does this word mean?"],[12,1,"1B. Conversational Repair","[Come si dice] [questo] [in italiano] [di solito]?","How do you usually say this in Italian?"],[13,1,"1B. Conversational Repair","[Come si scrive] [questo nome]? [Me lo può] [scrivere qui]?","How is this name spelled? Can you write it down for me here?"],[14,1,"1B. Conversational Repair","[Parla inglese], [per caso], [o proviamo] [in italiano]?","Do you speak English by chance, or shall we try in Italian?"],[15,1,"1B. Conversational Repair","[Un attimo solo], [controllo subito] [sul telefono].","Just one moment, I'll check right away on my phone."],[16,1,"1B. Conversational Repair","[Perfetto], [adesso ho capito tutto], [chiarissimo]!","Perfect, now I understand everything, crystal clear!"],[17,1,"1B. Conversational Repair","[Intende dire] [da questa parte], [o mi sono] [sbagliato]?","Do you mean this way, or did I get it wrong?"],[18,1,"1C. Questions & Negation","[Che cos'è questo], [e come] [si usa]?","What is this, and how is it used?"],[19,1,"1C. Questions & Negation","[Chi si occupa] [dei biglietti], [e dove] [lo trovo]?","Who handles tickets, and where can I find them?"],[20,1,"1C. Questions & Negation","[A che ora apre] [il museo], [e quando] [chiude stasera]?","What time does the museum open, and when does it close tonight?"],[21,1,"1C. Questions & Negation","[Perché è chiuso] [l'ingresso]? [C'è un evento] [oggi]?","Why is the entrance closed? Is there an event today?"],[22,1,"1C. Questions & Negation","[Non ne ho idea], [ma posso chiedere] [qui accanto].","I have no idea, but I can ask right next door."],[23,1,"1C. Questions & Negation","[No grazie], [non mi serve] [il sacchetto], [va benissimo così].","No thanks, I don't need a bag, it's totally fine like this."],[24,1,"1C. Questions & Negation","[Non fa niente], [non si preoccupi], [capita]!","Never mind, don't worry, it happens!"],[25,1,"1C. Questions & Negation","[Davvero]? [Non ci posso credere], [che sorpresa]!","Really? I can't believe it, what a surprise!"],[26,2,"2A. Desire (vorrei / ho voglia di)","[Vorrei prenotare] [un tavolo tranquillo] [per stasera] [alle otto].","I would like to book a quiet table for tonight at eight."],[27,2,"2A. Desire (vorrei / ho voglia di)","[Vorremmo visitare] [il centro storico] [a piedi] [con calma].","We would like to visit the historic center on foot at a relaxed pace."],[28,2,"2A. Desire (vorrei / ho voglia di)","[Ho davvero voglia di] [un buon gelato artigianale] [al pistacchio]!","I really feel like having a good artisanal pistachio gelato!"],[29,2,"2A. Desire (vorrei / ho voglia di)","[Vuoi rimanere] [ancora qui], [o preferisci] [andare in piazza]?","Do you want to stay here longer, or do you prefer going to the square?"],[30,2,"2A. Desire (vorrei / ho voglia di)","[Mi piacerebbe molto] [tornare in Sicilia] [la prossima primavera].","I would really love to return to Sicily next spring."],[31,2,"2A. Desire (vorrei / ho voglia di)","[Magari]! [Sarebbe fantastico] [fare una gita] [al mare].","If only / I wish! It would be fantastic to take a trip to the sea."],[32,2,"2B. Possibility & Permission (posso / può)","[Posso sedermi qui], [oppure questo posto] [è già occupato]?","May I sit here, or is this seat already taken?"],[33,2,"2B. Possibility & Permission (posso / può)","[Possiamo pagare] [con la carta], [o accettate solo] [contanti]?","Can we pay by card, or do you accept cash only?"],[34,2,"2B. Possibility & Permission (posso / può)","[Potrebbe indicarmi] [sulla mappa] [la strada più breve]?","Could you point out the shortest route for me on the map?"],[35,2,"2B. Possibility & Permission (posso / può)","[Si possono fare] [foto dentro], [senza flash]?","Can photos be taken inside, without flash?"],[36,2,"2B. Possibility & Permission (posso / può)","[Purtroppo non posso] [venire stasera], [ma ci vediamo] [domani].","Unfortunately I can't come tonight, but we'll see each other tomorrow."],[37,2,"2B. Possibility & Permission (posso / può)","[Si può comprare] [il biglietto online] [o direttamente] [a bordo]?","Can one buy the ticket online or directly on board?"],[38,2,"2C. Need & Obligation (devo / bisogna / serve)","[Devo assolutamente] [essere in stazione] [prima delle sei].","I absolutely have to be at the station before six."],[39,2,"2C. Need & Obligation (devo / bisogna / serve)","[Bisogna prenotare] [in anticipo], [o si può entrare] [senza fila]?","Is it necessary to book in advance, or can you walk in without lining up?"],[40,2,"2C. Need & Obligation (devo / bisogna / serve)","[Mi serve subito] [un bancomat] [che funzioni bene] [qui vicino].","I immediately need an ATM that works properly near here."],[41,2,"2C. Need & Obligation (devo / bisogna / serve)","[Ho bisogno di] [caricare il telefono] [per dieci minuti], [se possibile].","I need to charge my phone for ten minutes, if possible."],[42,2,"2C. Need & Obligation (devo / bisogna / serve)","[Non c'è bisogno di] [correre], [abbiamo ancora] [molto tempo].","There is no need to run, we still have plenty of time."],[43,2,"2C. Need & Obligation (devo / bisogna / serve)","[Vale davvero la pena] [salire sulla torre] [al tramonto]!","It is truly worth climbing the tower at sunset!"],[44,2,"2D. Past, Progressive & Future Frames","[Ieri sono arrivato] [a Roma] [con il treno] [da Milano].","Yesterday I arrived in Rome by train from Milan."],[45,2,"2D. Past, Progressive & Future Frames","[Abbiamo camminato tutto il giorno] [e abbiamo mangiato] [benissimo]!","We walked all day and ate amazingly well!"],[46,2,"2D. Past, Progressive & Future Frames","[Sto cercando] [una libreria tranquilla] [vicino al Duomo].","I am looking for a quiet bookstore near the cathedral."],[47,2,"2D. Past, Progressive & Future Frames","[Domani mattina] [partiremo presto] [per visitare] [Bologna].","Tomorrow morning we will leave early to visit Bologna."],[48,2,"2D. Past, Progressive & Future Frames","[Volevo chiederti] [un consiglio] [su dove cenare] [stasera].","I wanted to ask you for a tip on where to have dinner tonight."],[49,2,"2D. Past, Progressive & Future Frames","[Mi piace moltissimo] [questa città], [ma mi piacciono ancora di più] [i piccoli borghi].","I love this city, but I like the small villages even more."],[50,2,"2D. Past, Progressive & Future Frames","[Se non piove], [andiamo a fare] [una passeggiata] [lungo il fiume].","If it doesn't rain, we'll go for a walk along the river."],[51,3,"3A. Streets & Landmarks","[Mi scusi], [come si arriva] [a piedi] [in Piazza Navona]?","Excuse me, how do you get on foot to Piazza Navona?"],[52,3,"3A. Streets & Landmarks","[Vada sempre dritto] [fino al semaforo], [poi giri] [a sinistra].","Go straight ahead until the traffic light, then turn left."],[53,3,"3A. Streets & Landmarks","[Prenda la seconda strada] [a destra]; [la troverà] [di fronte alla chiesa].","Take the second street on the right; you'll find it across from the church."],[54,3,"3A. Streets & Landmarks","[È lontano da qui], [o ci vogliono] [solo dieci minuti]?","Is it far from here, or does it only take ten minutes?"],[55,3,"3A. Streets & Landmarks","[Mi sono perso] [nei vicoli]; [dove siamo] [esattamente]?","I got lost in the narrow alleys; where are we exactly?"],[56,3,"3A. Streets & Landmarks","[Attraversi il ponte] [e prosegua] [lungo il corso principale].","Cross the bridge and continue along the main avenue."],[57,3,"3A. Streets & Landmarks","[Dov'è il bagno] [più vicino], [per cortesia]?","Where is the closest restroom, please?"],[58,3,"3A. Streets & Landmarks","[C'è un bel punto panoramico] [da queste parti] [per il tramonto]?","Is there a nice scenic overlook around here for sunset?"],[59,3,"3A. Streets & Landmarks","[Sto cercando questo indirizzo]; [è in questo quartiere]?","I'm looking for this address; is it in this neighborhood?"],[60,3,"3A. Streets & Landmarks","[È proprio qui dietro l'angolo], [non può sbagliare]!","It's right here around the corner, you can't miss it!"],[61,3,"3B. Trains, Metro & Flights","[Un biglietto andata e ritorno] [per Venezia], [seconda classe], [per favore].","One round-trip ticket to Venice, second class, please."],[62,3,"3B. Trains, Metro & Flights","[Da quale binario] [parte il Frecciarossa] [per Napoli]?","From which platform does the Frecciarossa train to Naples depart?"],[63,3,"3B. Trains, Metro & Flights","[Devo convalidare il biglietto] [alla macchinetta] [prima di salire]?","Do I need to validate the ticket at the machine before boarding?"],[64,3,"3B. Trains, Metro & Flights","[Questo treno regionale] [è diretto], [o devo cambiare] [a Pisa]?","Is this regional train direct, or do I have to transfer in Pisa?"],[65,3,"3B. Trains, Metro & Flights","[Scusi], [il treno ha] [quindici minuti di ritardo], [vero]?","Excuse me, the train is fifteen minutes delayed, right?"],[66,3,"3B. Trains, Metro & Flights","[C'è uno sciopero dei trasporti] [oggi], [o gli autobus] [circolano regolarmente]?","Is there a transit strike today, or are buses running normally?"],[67,3,"3B. Trains, Metro & Flights","[Quale linea della metro] [porta direttamente] [alla Stazione Centrale]?","Which metro line goes directly to the Central Station?"],[68,3,"3B. Trains, Metro & Flights","[Scusi], [è libero questo posto] [vicino al finestrino]?","Excuse me, is this seat by the window free?"],[69,3,"3B. Trains, Metro & Flights","[A quale fermata] [devo scendere] [per arrivare] [al Colosseo]?","At which stop should I get off to reach the Colosseum?"],[70,3,"3B. Trains, Metro & Flights","[Ho perso la coincidenza]; [posso prendere] [il treno successivo]?","I missed my connection; can I take the next train?"],[71,3,"3B. Trains, Metro & Flights","[Dove si trova] [il banco del check-in] [e il ritiro bagagli]?","Where is the check-in desk and baggage claim located?"],[72,3,"3B. Trains, Metro & Flights","[Può fermarsi qui], [per favore]? [Quanto le devo]?","Can you stop here, please? How much do I owe you?"],[73,3,"3C. Hotels & Check-in","[Buongiorno], [ho una prenotazione] [a nome] [Rossi] [per tre notti].","Good day, I have a reservation under the name Rossi for three nights."],[74,3,"3C. Hotels & Check-in","[La camera è già pronta], [o possiamo lasciare] [le valigie qui]?","Is the room ready yet, or can we leave our suitcases here?"],[75,3,"3C. Hotels & Check-in","[A che ora servite] [la colazione], [ed è inclusa] [nel prezzo]?","What time do you serve breakfast, and is it included in the price?"],[76,3,"3C. Hotels & Check-in","[Qual è la password] [del Wi-Fi] [dell'albergo]?","What is the hotel Wi-Fi password?"],[77,3,"3C. Hotels & Check-in","[L'aria condizionata] / [L'acqua calda] [non funziona] [in camera nostra].","The air conditioning / hot water isn't working in our room."],[78,3,"3C. Hotels & Check-in","[Potremmo avere] [un cuscino in più] [e due asciugamani puliti]?","Could we have one extra pillow and two clean towels?"],[79,3,"3C. Hotels & Check-in","[Entro che ora] [dobbiamo fare] [il check-out] [domani mattina]?","By what time do we have to check out tomorrow morning?"],[80,3,"3C. Hotels & Check-in","[Vorremmo saldare il conto] [e la tassa di soggiorno]; [può chiamarci un taxi]?","We'd like to settle the bill and city tax; can you call us a taxi?"],[81,4,"4A. Bar & Caffè","[Buongiorno], [un caffè macchiato] [e un cornetto alla crema], [al banco per favore].","Good morning, an espresso macchiato and a cream croissant, at the counter please."],[82,4,"4A. Bar & Caffè","[Si paga prima] [alla cassa], [o direttamente] [al bancone]?","Do you pay first at the register, or directly at the counter?"],[83,4,"4A. Bar & Caffè","[Un cappuccino] [con latte d'avena] [e una spremuta d'arancia fresca], [per favore].","A cappuccino with oat milk and fresh-squeezed orange juice, please."],[84,4,"4A. Bar & Caffè","[Vorrei un caffè decaffeinato] [o un caffè d'orzo], [grazie].","I'd like a decaf espresso or a barley coffee, thanks."],[85,4,"4A. Bar & Caffè","[Se ci sediamo al tavolo] [fuori], [c'è un supplemento]?","If we sit at a table outside, is there an extra service charge?"],[86,4,"4A. Bar & Caffè","[Mi fa un panino] [con prosciutto crudo] [e mozzarella], [scaldato per favore]?","Could you make me a panino with prosciutto and mozzarella, warmed please?"],[87,4,"4A. Bar & Caffè","[Vorrei un cono medio] [con due gusti]: [nocciola e cioccolato fondente].","I'd like a medium cone with two flavors: hazelnut and dark chocolate."],[88,4,"4A. Bar & Caffè","[Nel pomeriggio] [ci prendiamo] [uno spritz] [per l'aperitivo]?","In the afternoon shall we grab a spritz for aperitivo?"],[89,4,"4A. Bar & Caffè","[Posso avere] [un bicchiere d'acqua naturale] [insieme al caffè]?","May I have a glass of still water along with the espresso?"],[90,4,"4A. Bar & Caffè","[Avete anche] [qualcosa di salato], [come una focaccia] [appena sfornata]?","Do you also have something savory, like freshly baked focaccia?"],[91,4,"4B. Trattoria & Ristorante","[Buonasera], [avete un tavolo] [per due persone] [all'aperto]?","Good evening, do you have a table for two people outdoors?"],[92,4,"4B. Trattoria & Ristorante","[Possiamo vedere il menù] [e la carta dei vini], [per favore]?","May we see the menu and the wine list, please?"],[93,4,"4B. Trattoria & Ristorante","[Qual è il piatto del giorno], [e che cosa] [ci consiglia]?","What is the dish of the day, and what do you recommend to us?"],[94,4,"4B. Trattoria & Ristorante","[Come antipasto] [dividiamo] [una bruschetta] [e la burrata fresca].","As an appetizer we'll share bruschetta and fresh burrata."],[95,4,"4B. Trattoria & Ristorante","[Come primo] [prendo] [i tagliolini al tartufo], [fatti in casa].","For the first course I'll have the homemade truffle tagliolini."],[96,4,"4B. Trattoria & Ristorante","[Come secondo] [e contorno], [vorrei il pesce alla griglia] [con verdure di stagione].","For the main and side, I'd like the grilled fish with seasonal vegetables."],[97,4,"4B. Trattoria & Ristorante","[Sono vegetariano] / [vegetariana]; [quali piatti] [sono senza carne]?","I am vegetarian; which dishes have no meat?"],[98,4,"4B. Trattoria & Ristorante","[Sono allergico alle noci] [e ai crostacei]; [può verificare] [in cucina]?","I am allergic to nuts and shellfish; can you check with the kitchen?"],[99,4,"4B. Trattoria & Ristorante","[Ci porta] [una bottiglia d'acqua frizzante] [e mezzo litro] [di vino rosso della casa]?","Could you bring us a bottle of sparkling water and half a liter of house red wine?"],[100,4,"4B. Trattoria & Ristorante","[Possiamo avere] [un po' di olio piccante] [e del parmigiano], [per favore]?","Could we have a little chili oil and some parmesan, please?"],[101,4,"4B. Trattoria & Ristorante","[Era tutto squisito]! [Complimenti davvero] [allo chef]!","Everything was delicious! Genuine compliments to the chef!"],[102,4,"4B. Trattoria & Ristorante","[Prendiamo anche] [un tiramisù da dividere] [e due amari]?","Shall we also have a tiramisù to share and two digestifs?"],[103,4,"4B. Trattoria & Ristorante","[Il conto, per favore]! [Il coperto] [è già incluso] [nel totale]?","The bill, please! Is the cover charge already included in the total?"],[104,4,"4B. Trattoria & Ristorante","[Mi scusi], [credo che ci sia] [un piccolo errore] [sul conto].","Excuse me, I think there's a small mistake on the bill."],[105,4,"4C. Mercato & Alimentari","[Vorrei due etti] [di prosciutto di Parma], [tagliato molto sottile].","I'd like 200 grams of Parma ham, sliced very thin."],[106,4,"4C. Mercato & Alimentari","[Mezzo chilo] [di pomodori maturi] [e un mazzetto] [di basilico fresco].","Half a kilo of ripe tomatoes and a bunch of fresh basil."],[107,4,"4C. Mercato & Alimentari","[Posso assaggiare] [un pezzettino] [di questo pecorino stagionato]?","May I taste a tiny piece of this aged pecorino cheese?"],[108,4,"4C. Mercato & Alimentari","[Queste pesche] [sono di stagione] [e dolci] [da mangiare oggi]?","Are these peaches in season and sweet to eat today?"],[109,4,"4C. Mercato & Alimentari","[Desidera qualcos'altro]? [No, basta così], [grazie mille]!","Would you like anything else? No, that's all, thank you very much!"],[110,4,"4C. Mercato & Alimentari","[Quanto viene] [al chilo] [quest'olio extravergine d'oliva]?","How much per kilo/liter is this extra-virgin olive oil?"],[111,4,"4C. Mercato & Alimentari","[Lo può mettere] [sottovuoto] [così lo porto] [in valigia]?","Can you vacuum-seal it so I can take it in my suitcase?"],[112,4,"4C. Mercato & Alimentari","[Ho già la mia borsa] [di tela], [non serve] [il sacchetto].","I already have my cloth tote bag, no need for a bag."],[113,4,"4C. Mercato & Alimentari","[Accettate il pagamento] [contactless] [anche per piccoli importi]?","Do you accept contactless payment even for small amounts?"],[114,4,"4C. Mercato & Alimentari","[A che ora chiudono] [i negozi] [per la pausa pranzo]?","What time do shops close for the midday lunch break?"],[115,4,"4C. Mercato & Alimentari","[Può darmi] [lo scontrino], [per cortesia]?","Could you give me the receipt, please?"],[116,5,"5A. Small Talk & Culture","[Di dov'è] [originariamente]? [Vive qui] [da molto tempo]?","Where are you from originally? Have you lived here long?"],[117,5,"5A. Small Talk & Culture","[Vengo dal Texas] [ed è la prima volta] [che visito l'Italia].","I'm from Texas and it's the first time I'm visiting Italy."],[118,5,"5A. Small Talk & Culture","[Che posto meraviglioso]! [Qui si mangia] [e si vive benissimo]!","What a wonderful place! People eat and live so well here!"],[119,5,"5A. Small Talk & Culture","[Che lavoro fa], [se posso] [chiederlo]?","What work do you do, if I may ask?"],[120,5,"5A. Small Talk & Culture","[Ha un posto preferito] [dove vanno i locali], [lontano dai turisti]?","Do you have a favorite spot where locals go, away from tourists?"],[121,5,"5A. Small Talk & Culture","[Ci vediamo] [domani pomeriggio] [per un caffè] [in piazza]?","Shall we meet tomorrow afternoon for a coffee in the square?"],[122,5,"5A. Small Talk & Culture","[Cin cin] / [Alla salute]! [Alla nostra] [bellissima serata]!","Cheers! To our wonderful evening!"],[123,5,"5A. Small Talk & Culture","[Tranquillo], [facciamo tutto] [con calma], [non c'è fretta].","Relax, we'll do everything calmly, there's no rush."],[124,5,"5A. Small Talk & Culture","[Buon fine settimana] [e in bocca al lupo] [per tutto]!","Have a great weekend and good luck with everything!"],[125,5,"5B. Weather & Shopping","[Oggi fa davvero caldo] [e c'è un sole splendido], [meglio stare all'ombra].","Today it's really hot and there's gorgeous sun, better to stay in the shade."],[126,5,"5B. Weather & Shopping","[Sembra che stia] [per piovere]; [hai portato] [l'ombrello]?","It looks like it's about to rain; did you bring an umbrella?"],[127,5,"5B. Weather & Shopping","[Do solo un'occhiata], [grazie lo stesso]!","I'm just taking a look, thanks anyway!"],[128,5,"5B. Weather & Shopping","[Posso provare] [questa camicia]? [Dov'è] [il camerino]?","May I try on this shirt? Where is the fitting room?"],[129,5,"5B. Weather & Shopping","[Avete una taglia] [più grande] [o un altro colore]?","Do you have a larger size or another color?"],[130,5,"5B. Weather & Shopping","[Mi sta benissimo], [la prendo]! [È in saldo]?","It fits me great, I'll take it! Is it on sale?"],[131,5,"5B. Weather & Shopping","[È possibile cambiarlo] [entro quattordici giorni] [con lo scontrino]?","Is it possible to exchange it within fourteen days with the receipt?"],[132,5,"5C. Health & Emergencies","[Non mi sento bene]; [ho un forte] [mal di testa] [e febbre].","I don't feel well; I have a bad headache and fever."],[133,5,"5C. Health & Emergencies","[Ha qualcosa] [per il mal di gola] [o il raffreddore] [senza ricetta]?","Do you have something for a sore throat or cold without a prescription?"],[134,5,"5C. Health & Emergencies","[Quante volte al giorno] [devo prendere] [queste pastiglie]?","How many times a day should I take these pills?"],[135,5,"5C. Health & Emergencies","[Dov'è la farmacia di turno] [aperta stanotte] [in questa zona]?","Where is the on-duty pharmacy open tonight in this area?"],[136,5,"5C. Health & Emergencies","[Aiuto, per favore]! [Chiami subito] [un'ambulanza] [al centododici]!","Help, please! Call an ambulance immediately at 112!"],[137,5,"5C. Health & Emergencies","[Ho perso il passaporto] / [Mi hanno rubato] [il portafoglio]!","I lost my passport / Someone stole my wallet!"],[138,5,"5C. Health & Emergencies","[Dov'è la stazione] [dei Carabinieri] [o l'ufficio oggetti smarriti]?","Where is the Carabinieri police station or lost-and-found office?"],[139,5,"5C. Health & Emergencies","[Sono allergico] [alla penicillina]; [è molto importante] [saperlo].","I am allergic to penicillin; it is very important to know."],[140,5,"5C. Health & Emergencies","[Mi può aiutare]? [Il mio cellulare] [non ha più campo].","Can you help me? My cell phone has no signal left."],[141,6,"6A. Numbers & Prices","[Quanto costa] [in tutto]? [Sono esattamente] [diciannove euro e cinquanta].","How much does it cost in total? It's exactly €19.50."],[142,6,"6A. Numbers & Prices","[Uno, due, tre], [dieci, venti], [quarantacinque] [e cento].","One, two, three, ten, twenty, forty-five, and one hundred."],[143,6,"6A. Numbers & Prices","[È un po' troppo caro] [per me]; [ha qualcosa di] [più economico]?","It's a bit too expensive for me; do you have something more affordable?"],[144,6,"6A. Numbers & Prices","[Può cambiarmi] [una banconota da cinquanta euro] [in spiccioli]?","Can you break a fifty-euro bill into small change for me?"],[145,6,"6A. Numbers & Prices","[Un etto], [mezzo chilo], [un litro] [e un paio di fette].","100 grams, half a kilo, one liter, and a couple of slices."],[146,6,"6A. Numbers & Prices","[Che ore sono]? [È l'una e mezza] / [Sono le tre e un quarto].","What time is it? It's 1:30 / It's 3:15."],[147,6,"6A. Numbers & Prices","[Ci vediamo] [alle sette meno un quarto] [davanti al teatro].","Let's meet at quarter to seven in front of the theater."],[148,6,"6A. Numbers & Prices","[La visita guidata] [dura circa un'ora e mezza], [dalle dieci alle undici e mezza].","The guided tour lasts about an hour and a half, from 10:00 to 11:30."],[149,6,"6A. Numbers & Prices","[È al primo piano], [la seconda porta] [sulla destra].","It's on the first floor (2nd US), the second door on the right."],[150,6,"6A. Numbers & Prices","[L'audioguida] [è già compresa] [nel prezzo del biglietto].","The audio guide is already included in the ticket price."],[151,6,"6B. Calendar & Connectors","[Oggi è mercoledì], [quindici maggio], [e domani] [è festa].","Today is Wednesday, May 15th, and tomorrow is a holiday."],[152,6,"6B. Calendar & Connectors","[Resto qui] [da lunedì a venerdì], [poi domenica] [riparto].","I'm staying here from Monday to Friday, then Sunday I leave again."],[153,6,"6B. Calendar & Connectors","[Due giorni fa] [pioveva forte], [ma la settimana prossima] [farà bello].","Two days ago it was raining hard, but next week the weather will be nice."],[154,6,"6B. Calendar & Connectors","[Prima prendiamo] [un caffè], [poi facciamo un giro] [al mercato].","First we'll grab a coffee, then we'll stroll through the market."],[155,6,"6B. Calendar & Connectors","[Sono stanco], [quindi stasera] [torno presto] [in albergo].","I'm tired, so tonight I'm heading back to the hotel early."],[156,6,"6B. Calendar & Connectors","[Anche se piove], [usciamo lo stesso] [a cena], [perché è l'ultima sera].","Even though it's raining, we're going out to dinner anyway, because it's our last night."],[157,6,"6B. Calendar & Connectors","[Da un lato è] [molto centrale], [invece dall'altro] [è sorprendentemente silenzioso].","On one hand it's very central, while on the other it's surprisingly quiet."],[158,6,"6B. Calendar & Connectors","[Infatti], [aveva proprio ragione]: [questo quartiere] [è incantevole]!","Indeed, you were totally right: this neighborhood is enchanting!"],[159,6,"6B. Calendar & Connectors","[Tutto sommato], [questo viaggio] [è stato un'esperienza] [indimenticabile].","All in all, this trip has been an unforgettable experience."],[160,6,"6B. Calendar & Connectors","[Grazie di cuore] [per questa splendida accoglienza], [spero di tornare presto] [in Italia]!","Heartfelt thanks for this splendid welcome, I hope to return to Italy soon!"]]};
+
+  function normalizeRemixSlots(raw) {
+    const norm = (arr) => (arr || []).map(x => ({ text: x.text || x.fr || x.de || x.it || '', en: x.en || '' }));
+    return {
+      slot1: norm(raw.slot1),
+      slot2: norm(raw.slot2),
+      slot3: norm(raw.slot3),
+      slot4: norm(raw.slot4)
+    };
+  }
 
   const LANG_PACKS = {
     fr: {
@@ -3497,14 +2259,10 @@ self.onmessage = async (e) => {
       isStarter: false,
       warmText: 'Bonjour, un café s’il vous plaît.',
       cleanSpeech: defaultSpeechClean,
+      slotLabels: ['Slot 1 • Opener', 'Slot 2 • Modal / Verb', 'Slot 3 • Action / Object', 'Slot 4 • Time / Politeness'],
       modules: FR_DATA.MODULE_METADATA,
       phrases: FR_DATA.PHRASES_160,
-      remixSlots: {
-        slot1: FR_DATA.REMIX_SLOTS.slot1.map(x => ({ text: x.fr || x.text, en: x.en })),
-        slot2: FR_DATA.REMIX_SLOTS.slot2.map(x => ({ text: x.fr || x.text, en: x.en })),
-        slot3: FR_DATA.REMIX_SLOTS.slot3.map(x => ({ text: x.fr || x.text, en: x.en })),
-        slot4: FR_DATA.REMIX_SLOTS.slot4.map(x => ({ text: x.fr || x.text, en: x.en }))
-      }
+      remixSlots: normalizeRemixSlots(FR_DATA.REMIX_SLOTS)
     },
     de: {
       code: 'de',
@@ -3513,27 +2271,14 @@ self.onmessage = async (e) => {
       bcp47: 'de-DE',
       supertonicLang: 'de',
       defaultPiperVoice: 'de_DE-thorsten-medium',
-      statusLabel: 'Backend Ready • 6 Starter',
-      isStarter: true,
+      statusLabel: '160 Phrases Complete',
+      isStarter: false,
       warmText: 'Guten Tag, einen Kaffee bitte.',
       cleanSpeech: defaultSpeechClean,
-      modules: [
-        { id: 1, name: 'Starter Basics (German Ready)', range: 'Phrases 1–6', total: 6, words: 'Import 160-phrase JSON anytime' }
-      ],
-      phrases: [
-        [1, 1, '1A. Openers', '[Entschuldigung], [sprechen Sie] [Englisch] [oder Deutsch]?', 'Excuse me, do you speak English or German?'],
-        [2, 1, '1A. Openers', '[Guten Tag], [wie geht es Ihnen] [heute]?', 'Good day, how are you doing today?'],
-        [3, 1, '1B. Requests', '[Ich möchte] [einen Kaffee] [mit Hafermilch], [bitte].', 'I would like a coffee with oat milk, please.'],
-        [4, 1, '1B. Requests', '[Könnten Sie] [das bitte] [noch einmal] [langsamer sagen]?', 'Could you please say that again more slowly?'],
-        [5, 1, '1C. Transit', '[Wo ist] [der nächste Bahnhof] [in dieser Straße]?', 'Where is the nearest train station on this street?'],
-        [6, 1, '1D. Courtesies', '[Vielen Dank] [für Ihre Hilfe], [einen schönen Tag noch]!', 'Many thanks for your help, have a nice day!']
-      ],
-      remixSlots: {
-        slot1: [{ text: 'Entschuldigung,', en: 'Excuse me,' }, { text: 'Guten Tag,', en: 'Good day,' }, { text: 'Bitte schön,', en: 'If you please,' }],
-        slot2: [{ text: 'ich möchte', en: 'I would like' }, { text: 'ich brauche', en: 'I need' }, { text: 'könnten Sie mir geben', en: 'could you give me' }],
-        slot3: [{ text: 'einen Kaffee', en: 'a coffee' }, { text: 'die Speisekarte', en: 'the menu' }, { text: 'eine Fahrkarte', en: 'a train ticket' }],
-        slot4: [{ text: 'bitte.', en: 'please.' }, { text: 'vielen Dank.', en: 'thank you very much.' }, { text: 'sofort, wenn möglich.', en: 'right away if possible.' }]
-      }
+      slotLabels: ['Slot 1 • Opener', 'Slot 2 • Modal (Pos. 2)', 'Slot 3 • Time / Context', 'Slot 4 • Object + Verb End'],
+      modules: DE_DATA.MODULE_METADATA,
+      phrases: DE_DATA.PHRASES_160,
+      remixSlots: normalizeRemixSlots(DE_DATA.REMIX_SLOTS)
     },
     it: {
       code: 'it',
@@ -3542,27 +2287,14 @@ self.onmessage = async (e) => {
       bcp47: 'it-IT',
       supertonicLang: 'it',
       defaultPiperVoice: 'it_IT-paola-medium',
-      statusLabel: 'Backend Ready • 6 Starter',
-      isStarter: true,
+      statusLabel: '160 Phrases Complete',
+      isStarter: false,
       warmText: 'Buongiorno, un caffè per favore.',
       cleanSpeech: defaultSpeechClean,
-      modules: [
-        { id: 1, name: 'Starter Basics (Italian Ready)', range: 'Phrases 1–6', total: 6, words: 'Import 160-phrase JSON anytime' }
-      ],
-      phrases: [
-        [1, 1, '1A. Openers', '[Mi scusi], [parla] [inglese] [o italiano]?', 'Excuse me, do you speak English or Italian?'],
-        [2, 1, '1A. Openers', '[Buongiorno], [come sta] [oggi]?', 'Good morning, how are you today?'],
-        [3, 1, '1B. Requests', '[Vorrei] [un caffè] [e un cornetto], [per favore].', 'I would like an espresso and a croissant, please.'],
-        [4, 1, '1B. Requests', '[Può ripetere] [un po’ più lentamente], [per cortesia]?', 'Can you repeat a bit more slowly, please?'],
-        [5, 1, '1C. Transit', '[Dov’è] [la stazione centrale] [da questa parte]?', 'Where is the central station in this direction?'],
-        [6, 1, '1D. Courtesies', '[Grazie mille] [per l’aiuto], [buona giornata]!', 'Thank you so much for the help, have a great day!']
-      ],
-      remixSlots: {
-        slot1: [{ text: 'Mi scusi,', en: 'Excuse me,' }, { text: 'Buongiorno,', en: 'Good morning,' }, { text: 'Per cortesia,', en: 'Kindly,' }],
-        slot2: [{ text: 'vorrei', en: 'I would like' }, { text: 'cerco', en: 'I am looking for' }, { text: 'mi può portare', en: 'can you bring me' }],
-        slot3: [{ text: 'un caffè', en: 'an espresso' }, { text: 'il conto', en: 'the bill' }, { text: 'un biglietto', en: 'a ticket' }],
-        slot4: [{ text: 'per favore.', en: 'please.' }, { text: 'grazie mille.', en: 'thank you very much.' }, { text: 'appena possibile.', en: 'as soon as possible.' }]
-      }
+      slotLabels: ['Slot 1 • Opener', 'Slot 2 • Modal / Verb', 'Slot 3 • Action / Object', 'Slot 4 • Time / Politeness'],
+      modules: IT_DATA.MODULE_METADATA,
+      phrases: IT_DATA.PHRASES_160,
+      remixSlots: normalizeRemixSlots(IT_DATA.REMIX_SLOTS)
     }
   };
 
@@ -3883,10 +2615,30 @@ self.onmessage = async (e) => {
       this.worker.onmessage = (e) => this.onWorkerMsg(e.data || {});
       this.worker.onerror = (err) => {
         const msg = err && err.message ? err.message : 'Worker error';
+        this.progressText = 'Error: ' + msg;
         this.setStatusLine('Neural worker error: ' + msg);
         this.rejectPending(new Error(msg));
       };
       return this.worker;
+    },
+
+    resetWorker(reason) {
+      if (this.worker) {
+        try { this.worker.terminate(); } catch (e) {}
+        this.worker = null;
+      }
+      if (this.workerURL) {
+        try { URL.revokeObjectURL(this.workerURL); } catch (e) {}
+        this.workerURL = null;
+      }
+      this.readyEngine = null;
+      this.readyVoiceId = null;
+      this.backendKind = null;
+      this.initTargetKey = null;
+      this.pendingQueue = [];
+      this.progressPct = 0;
+      this.progressText = reason || 'Download cancelled.';
+      this.rejectPending(new Error(reason || 'Cancelled'));
     },
 
     rejectPending(err) {
@@ -3895,6 +2647,7 @@ self.onmessage = async (e) => {
         this.activeReq = null;
       }
       while (this.initWaiters.length) this.initWaiters.shift().rej(err);
+      this.initTargetKey = null;
       this.busy = false;
       updateEngineUI();
     },
@@ -4020,8 +2773,13 @@ self.onmessage = async (e) => {
       if (this.readyEngine === engine && (engine === 'supertonic' || this.readyVoiceId === voiceId)) {
         return Promise.resolve();
       }
+      const targetKey = engine + ':' + voiceId;
+      if (this.busy && this.initTargetKey && this.initTargetKey !== targetKey) {
+        this.resetWorker('Switching engine...');
+      }
       const w = this.ensureWorker();
       this.busy = true;
+      this.initTargetKey = targetKey;
       this.progressPct = 0;
       this.progressText = allowDownload ? 'Starting download...' : 'Loading cached neural model...';
       updateEngineUI();
@@ -4689,7 +3447,10 @@ self.onmessage = async (e) => {
   function populateRemixUI() {
     const pack = getActivePack();
     const slots = pack.remixSlots;
+    const labels = pack.slotLabels || ['Slot 1 • Opener', 'Slot 2 • Modal / Verb', 'Slot 3 • Object / Topic', 'Slot 4 • Politeness / Tag'];
     ['slot1', 'slot2', 'slot3', 'slot4'].forEach((key, idx) => {
+      const lbl = document.getElementById('remixLabel' + (idx + 1));
+      if (lbl && labels[idx]) lbl.textContent = labels[idx];
       const sel = document.getElementById('remixSlot' + (idx + 1));
       sel.textContent = '';
       (slots[key] || []).forEach((item, i) => {
@@ -4939,10 +3700,12 @@ self.onmessage = async (e) => {
 
     // Download/Load progress box
     const progWrap = document.getElementById('neuralProgressWrap');
+    const cancelBtn = document.getElementById('cancelDownloadBtn');
     if (PronunciationHub.busy || PronunciationHub.progressText) {
       progWrap.classList.remove('hidden');
       document.getElementById('neuralProgressLabel').textContent = PronunciationHub.progressText;
       document.getElementById('neuralProgressBar').style.width = (PronunciationHub.progressPct || 0) + '%';
+      if (cancelBtn) cancelBtn.classList.toggle('hidden', !PronunciationHub.busy);
     } else {
       progWrap.classList.add('hidden');
     }
@@ -5117,6 +3880,14 @@ self.onmessage = async (e) => {
       PronunciationHub.stopAll();
       appSettings.activeLang = e.target.value;
       saveGlobalSettings();
+      const pack = getActivePack();
+      const csLang = document.getElementById('customSynthLang');
+      const sbLang = document.getElementById('sandboxLangSelect');
+      const sbInput = document.getElementById('sandboxTextInput');
+      if (csLang && LANG_PACKS[pack.code]) csLang.value = pack.code;
+      if (sbLang && LANG_PACKS[pack.code]) sbLang.value = pack.code;
+      if (sbInput && pack.warmText) sbInput.value = pack.warmText;
+      audioCfg.uiPiperVoice = PronunciationHub.getPiperVoiceForLang(pack.code);
       loadSRSState(appSettings.activeLang);
       populateSelectors();
       syncSettingsControls();
@@ -5194,6 +3965,10 @@ self.onmessage = async (e) => {
       }
     });
     document.getElementById('useSupertonicBtn').addEventListener('click', () => activateNeuralEngine('supertonic'));
+    document.getElementById('cancelDownloadBtn').addEventListener('click', () => {
+      PronunciationHub.resetWorker('Download cancelled by user.');
+      PronunciationHub.probe();
+    });
     document.getElementById('unloadRamBtn').addEventListener('click', () => PronunciationHub.unloadRAM());
     document.getElementById('purgePiperBtn').addEventListener('click', () => {
       if (audioCfg.engine === 'piper') { audioCfg.engine = 'system'; saveAudioCfg(); }
